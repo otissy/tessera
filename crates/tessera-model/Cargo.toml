@@ -1,0 +1,13 @@
+[package]
+name = "tessera-model"
+description = "Model loading and CPU forward pass for the Tessera inference engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tessera-gguf = { path = "../tessera-gguf" }
+tessera-cpu = { path = "../tessera-cpu" }
+tessera-tokenizer = { path = "../tessera-tokenizer" }

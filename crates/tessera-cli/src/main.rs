@@ -1,33 +1,164 @@
-//! `tessera` command line. Step 1: `tessera inspect <model.gguf>` shows what is inside a GGUF file.
+//! `tessera` command line.
+//!   tessera inspect  <model.gguf>                      what is inside a GGUF file
+//!   tessera tokenize <model.gguf> <text>               token ids, like llama.cpp's llama-tokenize --ids
+//!   tessera run      <model.gguf> [options] <prompt>   generate text (greedy by default, like llama-simple)
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Instant;
 use tessera_gguf::{split, GgmlType, Value};
+use tessera_model::sample::Sampler;
+use tessera_model::{Model, Session};
+
+const USAGE: &str = "usage:
+  tessera inspect  <model.gguf>
+  tessera tokenize <model.gguf> <text>
+  tessera run      <model.gguf> [-n tokens] [--temp t] [--top-k k] [--top-p p] [--seed s] [--ctx n] [--threads n] <prompt>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
+    let r = match args.first().map(String::as_str) {
         Some("inspect") if args.len() == 2 => inspect(Path::new(&args[1])),
+        Some("tokenize") if args.len() == 3 => tokenize(&args[1], &args[2]),
+        Some("run") if args.len() >= 3 => run(&args[1..]),
         Some("--version") | Some("-V") => {
             println!("tessera {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
+            Ok(())
         }
         _ => {
-            eprintln!("Tessera {}\n\nusage:\n  tessera inspect <model.gguf>   show the model's metadata and tensors", env!("CARGO_PKG_VERSION"));
-            ExitCode::from(2)
+            eprintln!("Tessera {}\n\n{USAGE}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::from(2);
+        }
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
         }
     }
 }
 
-fn inspect(path: &Path) -> ExitCode {
-    let g = match tessera_gguf::open(path) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("{}: {e}", path.display());
-            return ExitCode::FAILURE;
+fn tokenize(model: &str, text: &str) -> Result<(), String> {
+    let g = tessera_gguf::open(model).map_err(|e| e.to_string())?;
+    let t = tessera_tokenizer::Tokenizer::from_gguf(&g)?;
+    if let Some(w) = &t.warning {
+        eprintln!("warning: {w}");
+    }
+    let ids = t.encode(text, true, true);
+    println!("[{}]", ids.iter().map(u32::to_string).collect::<Vec<_>>().join(", "));
+    Ok(())
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let model_path = &args[0];
+    let (mut n_predict, mut temp, mut top_k, mut top_p, mut seed) = (64usize, 0.0f32, 40usize, 0.95f32, 1u64);
+    let mut ctx: Option<usize> = None;
+    let mut threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut prompt: Option<&str> = None;
+    let mut it = args[1..].iter();
+    while let Some(a) = it.next() {
+        let mut val = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
+        let num = |s: &String, name: &str| s.parse::<f64>().map_err(|_| format!("{name}: \"{s}\" is not a number"));
+        match a.as_str() {
+            "-n" => n_predict = num(val("-n")?, "-n")? as usize,
+            "--temp" => temp = num(val("--temp")?, "--temp")? as f32,
+            "--top-k" => top_k = num(val("--top-k")?, "--top-k")? as usize,
+            "--top-p" => top_p = num(val("--top-p")?, "--top-p")? as f32,
+            "--seed" => seed = num(val("--seed")?, "--seed")? as u64,
+            "--ctx" => ctx = Some(num(val("--ctx")?, "--ctx")? as usize),
+            "--threads" | "-t" => threads = num(val("--threads")?, "--threads")?.max(1.0) as usize,
+            s if s.starts_with('-') && s.len() > 1 => return Err(format!("unknown option {s}\n{USAGE}")),
+            s => prompt = Some(s),
         }
-    };
+    }
+    let prompt = prompt.ok_or_else(|| format!("no prompt given\n{USAGE}"))?;
+
+    let t0 = Instant::now();
+    let model = Model::open(model_path)?;
+    if let Some(w) = &model.tokenizer.warning {
+        eprintln!("warning: {w}");
+    }
+    let tok = &model.tokenizer;
+    let ids = tok.encode(prompt, true, true);
+    if ids.is_empty() {
+        return Err("the prompt gave no tokens".into());
+    }
+    let n_ctx = ctx.unwrap_or(ids.len() + n_predict).min(model.hp.ctx_train.max(ids.len() + 1));
+    let mut sess = Session::new(&model, n_ctx, threads);
+    let mut sampler = Sampler::new(temp, top_k, top_p, seed);
+    let load = t0.elapsed();
+
+    let mut out = Utf8Out::default();
+    for &id in &ids {
+        out.push(&tok.piece(id, true));
+    }
+    let t1 = Instant::now();
+    let mut logits = Vec::new();
+    for &id in &ids {
+        logits = sess.forward(id)?.to_vec();
+    }
+    let prompt_time = t1.elapsed();
+    let t2 = Instant::now();
+    let mut generated = 0;
+    for _ in 0..n_predict {
+        let next = sampler.sample(&logits);
+        if tok.is_eog(next) {
+            break;
+        }
+        out.push(&tok.piece(next, true));
+        generated += 1;
+        if sess.pos >= sess.n_ctx {
+            break;
+        }
+        logits = sess.forward(next)?.to_vec();
+    }
+    out.finish();
+    let gen_time = t2.elapsed();
+    eprintln!(
+        "\ntessera: loaded in {:.2}s | prompt {} tokens, {:.1} tok/s | generated {} tokens, {:.1} tok/s | {} threads",
+        load.as_secs_f64(),
+        ids.len(),
+        ids.len() as f64 / prompt_time.as_secs_f64().max(1e-9),
+        generated,
+        generated as f64 / gen_time.as_secs_f64().max(1e-9),
+        threads
+    );
+    Ok(())
+}
+
+/// Prints bytes as they come, holding back an incomplete UTF-8 character until its last byte arrives.
+#[derive(Default)]
+struct Utf8Out {
+    buf: Vec<u8>,
+}
+
+impl Utf8Out {
+    fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+        let valid = match std::str::from_utf8(&self.buf) {
+            Ok(_) => self.buf.len(),
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            Err(_) => self.buf.len(),
+        };
+        let mut o = std::io::stdout().lock();
+        let _ = o.write_all(&self.buf[..valid]);
+        let _ = o.flush();
+        self.buf.drain(..valid);
+    }
+
+    fn finish(&mut self) {
+        let mut o = std::io::stdout().lock();
+        let _ = o.write_all(&self.buf);
+        let _ = writeln!(o);
+        self.buf.clear();
+    }
+}
+
+fn inspect(path: &Path) -> Result<(), String> {
+    let g = tessera_gguf::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     println!("file        {}", path.display());
     println!("gguf        version {} ({:?}-endian), alignment {}", g.version, g.endian, g.alignment);
     if let Some(kind) = split::sidecar(path) {
@@ -38,7 +169,16 @@ fn inspect(path: &Path) -> ExitCode {
     }
     println!("arch        {}", g.architecture().unwrap_or("?"));
     println!("name        {}", g.get_str("general.name").unwrap_or("?"));
-    for key in ["context_length", "embedding_length", "block_count", "attention.head_count", "attention.head_count_kv", "expert_count", "expert_used_count", "nextn_predict_layers"] {
+    for key in [
+        "context_length",
+        "embedding_length",
+        "block_count",
+        "attention.head_count",
+        "attention.head_count_kv",
+        "expert_count",
+        "expert_used_count",
+        "nextn_predict_layers",
+    ] {
         if let Some(v) = g.arch_key(key) {
             println!("{:<11} {}", key.rsplit('.').next().unwrap_or(key), short(v));
         }
@@ -59,13 +199,14 @@ fn inspect(path: &Path) -> ExitCode {
         e.1 += t.n_bytes();
     }
     for (ty, (n, b)) in &by_type {
-        println!("  {:<9} {:>5} tensors {:>10.2} MB  ({:.3} bits/weight)", ty.name(), n, *b as f64 / 1e6, ty.bits_per_weight());
+        let runs = if tessera_cpu::quant::supported(*ty) { "" } else { "  (can't run yet)" };
+        println!("  {:<9} {:>5} tensors {:>10.2} MB  ({:.3} bits/weight){runs}", ty.name(), n, *b as f64 / 1e6, ty.bits_per_weight());
     }
     println!("\nmetadata ({} keys)", g.metadata.len());
     for (k, v) in &g.metadata {
         println!("  {k:<44} {}", short(v));
     }
-    ExitCode::SUCCESS
+    Ok(())
 }
 
 /// A value shortened for the screen (long arrays and texts are cut).

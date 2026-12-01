@@ -13,7 +13,50 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with: { components: "clippy, rustfmt" }
       - uses: Swatinem/rust-cache@v2
+      - name: reference values from the gguf Python package
+        run: |
+          pip install --quiet gguf numpy
+          python3 tools/quant_vectors.py "$RUNNER_TEMP/qv"
       - run: cargo test --workspace
+        env:
+          TESSERA_QUANT_VECTORS: ${{ runner.temp }}/qv
       - run: cargo clippy --workspace --all-targets
-      - name: build the command line tool
-        run: cargo build --release -p tessera-llm
+
+  # Same models, same prompts: Tessera vs llama.cpp (pinned build), token ids and greedy text.
+  parity:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      LLAMA_BUILD: b12870
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p tessera-llm
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: parity-models-v1
+      - name: test models
+        run: |
+          mkdir -p models
+          get() { [ -s "models/$2" ] || curl -sfL --retry 3 -o "models/$2" "$1"; }
+          get https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories15M-q4_0.gguf stories15M-q4_0.gguf
+          get https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf Qwen3-0.6B-Q8_0.gguf
+          get https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf Qwen3-0.6B-Q4_K_M.gguf
+          ls -la models
+      - name: llama.cpp ${{ env.LLAMA_BUILD }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$LLAMA_BUILD" -R ggml-org/llama.cpp -p "llama-$LLAMA_BUILD-bin-ubuntu-x64.tar.gz" -O llama.tgz
+          mkdir -p llama && tar -xzf llama.tgz -C llama
+          echo "LLAMA_DIR=$(dirname "$(find "$PWD/llama" -name llama-tokenize -type f | head -1)")" >> "$GITHUB_ENV"
+      - name: compare
+        run: |
+          ls "$LLAMA_DIR" | head -50
+          python3 tools/parity.py "$LLAMA_DIR" target/release/tessera \
+            "models/stories15M-q4_0.gguf:Once upon a time" \
+            "models/Qwen3-0.6B-Q8_0.gguf:The capital of France is" \
+            "models/Qwen3-0.6B-Q4_K_M.gguf:The capital of France is"

@@ -1,0 +1,6 @@
+//! Tessera CPU backend: number formats, dequantisation and the math of a forward pass.
+//! Step 1 aims at correct output; the fast kernels (AVX2/AVX-512/NEON, fused quantised dots) come in step 2.
+
+pub mod half;
+pub mod ops;
+pub mod quant;

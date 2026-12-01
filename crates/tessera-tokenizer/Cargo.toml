@@ -1,0 +1,11 @@
+[package]
+name = "tessera-tokenizer"
+description = "Tokenizers (SentencePiece, byte-level BPE) from GGUF files, for Tessera"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tessera-gguf = { path = "../tessera-gguf" }

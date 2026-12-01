@@ -1,0 +1,69 @@
+"""Compare Tessera with llama.cpp on real models: token ids for a set of texts, and greedy generated text.
+Usage: python tools/parity.py <llama.cpp bin dir> <tessera binary> <model.gguf>:<prompt> ...
+Exit code 1 if tokenisation differs anywhere or generation differs right away."""
+import os
+import subprocess
+import sys
+
+TEXTS = [
+    "Hello world",
+    "Hello world's 12345 !!\n\n  x",
+    "  leading spaces and trailing  ",
+    "naïve café — ünïcödé 中文 日本語 🙂",
+    "<|im_start|>user\nHi there<|im_end|>\n",
+    "def f(x):\n    return x*2\n",
+    "I'm, you're, they'll, we'd, it's, I'LL",
+    "tabs\tand\r\nwindows newlines 3.14159 1,000,000",
+]
+
+llama_dir, tessera = sys.argv[1], sys.argv[2]
+env = dict(os.environ, LD_LIBRARY_PATH=llama_dir + ":" + os.environ.get("LD_LIBRARY_PATH", ""))
+
+
+def sh(cmd):
+    r = subprocess.run(cmd, capture_output=True, env=env, timeout=1800)
+    return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
+
+
+def ids(out):
+    lines = [l for l in out.splitlines() if l.strip().startswith("[")]
+    return lines[-1].strip() if lines else "(none)"
+
+
+failed = False
+for spec in sys.argv[3:]:
+    model, prompt = spec.split(":", 1)
+    print(f"\n=== {os.path.basename(model)}")
+    bad = 0
+    for text in TEXTS:
+        _, a, ea = sh([os.path.join(llama_dir, "llama-tokenize"), "-m", model, "-p", text, "--ids", "--log-disable"])
+        _, b, eb = sh([tessera, "tokenize", model, text])
+        if ids(a) != ids(b):
+            bad += 1
+            print(f"  TOKENS DIFFER for {text!r}\n    llama.cpp: {ids(a)}\n    tessera:   {ids(b)}")
+            if ids(a) == "(none)":
+                print("    llama.cpp stderr:", ea[-500:])
+    print(f"  tokenizer: {len(TEXTS) - bad}/{len(TEXTS)} texts identical")
+    failed |= bad > 0
+
+    n = "48"
+    _, a, ea = sh([os.path.join(llama_dir, "llama-simple"), "-m", model, "-n", n, prompt])
+    code, b, eb = sh([tessera, "run", model, "-n", n, "--threads", "4", prompt])
+    a, b = a.rstrip(), b.rstrip()
+    common = 0
+    while common < min(len(a), len(b)) and a[common] == b[common]:
+        common += 1
+    print(f"  llama.cpp: {a!r}\n  tessera:   {b!r}")
+    print("  " + eb.strip().splitlines()[-1] if eb.strip() else "  (no stats)")
+    if code != 0:
+        print("  tessera failed:", eb[-800:])
+        failed = True
+    elif a == b:
+        print("  generation: identical")
+    else:
+        # llama.cpp rounds activations to 8 bits for quantised dot products, so a late divergence is expected;
+        # an early one means a bug.
+        print(f"  generation: same for the first {common} characters, then differs")
+        failed |= common < len(prompt) + 40
+
+sys.exit(1 if failed else 0)
