@@ -251,6 +251,9 @@ struct GpuLayer {
     bq: Option<DevF>,
     bk: Option<DevF>,
     bv: Option<DevF>,
+    /// the feed-forward (routed experts) runs on the CPU: the GPU pass hands the normed activations over and takes
+    /// the result back (MoE models bigger than the GPU)
+    cpu_ffn: bool,
 }
 
 struct GpuModel {
@@ -628,9 +631,12 @@ impl Model {
                             }
                         }
                 };
-                if let Ffn::Moe { gate: eg, up: eu, down: ed, .. } = &mut layer.ffn {
+                if let Ffn::Moe { router, gate: eg, up: eu, down: ed, shared } = &mut layer.ffn {
                     let need = (eg.len + eu.len + ed.len) as u64;
-                    if need <= free && [&*eg, &*eu, &*ed].iter().all(|t| fits(t, free)) {
+                    // experts the GPU can't run as a whole layer (a shared expert, an unsupported type) stay in RAM:
+                    // the CPU runs them faster than one GPU round trip per product
+                    let runs = shared.is_none() && g.graph().is_some_and(|gr| gr.moe_ok(router.ty, eg.ty, eu.ty, ed.ty));
+                    if runs && need <= free && [&*eg, &*eu, &*ed].iter().all(|t| fits(t, free)) {
                         for t in [eg, eu, ed] {
                             up(t, &mut free)?;
                         }
@@ -687,10 +693,23 @@ impl Model {
             Ffn::Dense { .. } => true,
             Ffn::Moe { router, gate, up, down, shared } => shared.is_none() && g.graph().is_some_and(|gr| gr.moe_ok(router.ty, gate.ty, up.ty, down.ty)),
         };
-        let graph_n = if plain {
-            self.layers[..self.gpu_layers].iter().take_while(|l| ffn_ok(&l.ffn) && mixer_ok(l) && l.attn_norm.is_some() && l.ffn_norm.is_some() && l.bo.is_none()).count()
-        } else {
+        let on_gpu = |ts: &[TRef]| ts.iter().all(|t| t.dev.is_some());
+        let mixer_up = |l: &Layer| match &l.gdn {
+            Some(gd) => on_gpu(&[gd.qkv, gd.z, gd.beta, gd.alpha, gd.out]),
+            None => on_gpu(&[l.wq, l.wk, l.wv, l.wo]),
+        };
+        // the GPU runs this layer's experts itself (else, in hybrid mode, they are handed to the CPU)
+        let ffn_gpu = |l: &Layer| match &l.ffn {
+            Ffn::Dense { gate, up, down } => on_gpu(&[*gate, *up, *down]),
+            Ffn::Moe { router, gate, up, down, .. } => ffn_ok(&l.ffn) && on_gpu(&[*router, *gate, *up, *down]),
+        };
+        let base_ok = |l: &Layer| mixer_ok(l) && l.attn_norm.is_some() && l.ffn_norm.is_some() && l.bo.is_none();
+        let graph_n = if !plain {
             0
+        } else if hybrid {
+            self.layers.iter().take_while(|l| base_ok(l) && mixer_up(l) && (ffn_gpu(l) || matches!(l.ffn, Ffn::Moe { .. }))).count()
+        } else {
+            self.layers[..self.gpu_layers].iter().take_while(|l| ffn_ok(&l.ffn) && base_ok(l)).count()
         };
         if graph_n > 0 && std::env::var_os("TESSERA_NO_FULL_GPU").is_none() {
             if let Some(gr) = g.graph() {
@@ -716,6 +735,7 @@ impl Model {
                             Some(gd) => Some(GpuGdn { conv_w: put(&gd.conv)?, dt: put(&gd.dt_bias)?, a: put(&gd.a)?, norm: put(&gd.norm)? }),
                             None => None,
                         },
+                        cpu_ffn: !ffn_gpu(l),
                     });
                 }
                 self.full_gpu = Some(GpuModel { layers, output_norm: put(&self.output_norm)?, rope_freqs: opt(&self.rope_freqs)? });
@@ -735,6 +755,9 @@ impl Model {
             self.layers.len(),
             if self.gpu_output { " + output" } else { "" },
             match &self.full_gpu {
+                Some(g) if g.layers.iter().any(|l| l.cpu_ffn) => {
+                    format!(", layers 1-{} on the GPU with {} layers' experts on the CPU", g.layers.len(), g.layers.iter().filter(|l| l.cpu_ffn).count())
+                }
                 Some(g) if g.layers.len() == self.layers.len() && self.gpu_output => ", whole forward pass there".to_string(),
                 Some(g) => format!(", layers 1-{} run fully on the GPU, the rest on the CPU", g.layers.len()),
                 None => String::new(),
@@ -1088,7 +1111,7 @@ impl<'m> Session<'m> {
         // record everything from here and run it with one launch (CUDA Graphs); the next pass of the same shape
         // replays the recording (positions are read from GPU memory). The first pass of a session runs directly so
         // scratch buffers get sized outside a recording.
-        let record = self.pos > 0;
+        let record = self.pos > 0 && !gm.layers.iter().any(|l| l.cpu_ffn);
         let key = s.id << 16 | nb as u64;
         if !(record && gr.replay(key)?) {
             if record {
@@ -1247,6 +1270,17 @@ impl<'m> Session<'m> {
                         gr.glu(s.g, s.u, nb * gate.rows, m.gelu)?;
                     }
                     mm(*down, s.g, s.o)?;
+                }
+                Ffn::Moe { router, gate, up, down, shared } if gl.cpu_ffn => {
+                    // experts on the CPU: the normed activations come over (this waits for the GPU), the experts'
+                    // sum goes back
+                    let mut xh = vec![0f32; nb * ne];
+                    gr.read(s.xn, &mut xh)?;
+                    let mut acts: Vec<Act> = (0..nb).map(|_| Act::new(&[])).collect();
+                    set_acts(&xh, None, eps, ne, &mut acts);
+                    let mut oh = vec![0f32; nb * ne];
+                    self.moe(*router, *gate, *up, *down, shared.as_deref(), &acts, &mut oh, true)?;
+                    gr.write(s.o, &oh)?;
                 }
                 Ffn::Moe { router, gate, up, down, .. } => {
                     let b = s.moe.as_ref().ok_or("no expert buffers")?;
@@ -1471,7 +1505,7 @@ impl<'m> Session<'m> {
                     clock.lap("matmul ffn");
                 }
                 Ffn::Moe { router, gate, up, down, shared } => {
-                    self.moe(*router, *gate, *up, *down, shared.as_deref(), &acts, &mut o)?;
+                    self.moe(*router, *gate, *up, *down, shared.as_deref(), &acts, &mut o, false)?;
                     clock.lap("moe ffn");
                 }
             }
@@ -1634,11 +1668,19 @@ impl<'m> Session<'m> {
 
     /// Mixture of experts: each token picks its top experts; tokens are grouped per expert so each expert's
     /// weights are read once per batch.
-    fn moe(&self, router: TRef, gate: TRef, up: TRef, down: TRef, shared: Option<&Shared>, acts: &[Act], out: &mut [f32]) -> Result<()> {
+    /// The experts for a batch: out[b] = sum of the chosen experts' outputs (and the shared expert's), weighted.
+    /// `cpu_only`: ignore GPU copies of the weights (the caller is the GPU pass handing the experts over).
+    #[allow(clippy::too_many_arguments)]
+    fn moe(&self, router: TRef, gate: TRef, up: TRef, down: TRef, shared: Option<&Shared>, acts: &[Act], out: &mut [f32], cpu_only: bool) -> Result<()> {
         let hp = &self.m.hp;
         let (nb, ne, n_exp, k) = (acts.len(), hp.n_embd, hp.n_expert, hp.n_expert_used);
         let mut logits = vec![0f32; nb * n_exp];
-        self.m.mm(router, &acts.iter().collect::<Vec<_>>(), &mut logits)?;
+        let refs: Vec<&Act> = acts.iter().collect();
+        if cpu_only {
+            ops::matmul_refs(&self.m.qm(router), &refs, &mut logits);
+        } else {
+            self.m.mm(router, &refs, &mut logits)?;
+        }
         // per expert: (token, weight)
         let mut routed: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_exp];
         let mut idx: Vec<usize> = Vec::with_capacity(n_exp);
@@ -1676,7 +1718,7 @@ impl<'m> Session<'m> {
         out.fill(0.0);
         // experts in GPU memory (hybrid placement) go one at a time through the GPU; the rest together on the CPU
         let (on_gpu, on_cpu): (Vec<ExpertJob>, Vec<ExpertJob>) =
-            jobs.into_iter().partition(|j| self.m.gpu.is_some() && [j.gate, j.up, j.down].iter().any(|t| t.dev.is_some()));
+            jobs.into_iter().partition(|j| !cpu_only && self.m.gpu.is_some() && [j.gate, j.up, j.down].iter().any(|t| t.dev.is_some()));
         for j in &on_gpu {
             let xs: Vec<&Act> = j.toks.iter().map(|&(b, _)| &acts[b]).collect();
             let mut y = vec![0f32; j.toks.len() * ne];
