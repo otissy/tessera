@@ -1,0 +1,12 @@
+[package]
+name = "tessera-vulkan"
+description = "Vulkan backend of the Tessera inference engine (loader at runtime, SPIR-V kernels)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tessera-gguf = { path = "../tessera-gguf" }
+tessera-cpu = { path = "../tessera-cpu" }

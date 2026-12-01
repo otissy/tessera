@@ -106,3 +106,29 @@ jobs:
           name: matvec-ptx
           path: matvec.ptx
           retention-days: 7
+
+  # Vulkan kernels: built with glslc and checked on Mesa's software Vulkan (lavapipe) against the CPU.
+  vulkan-kernels:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: glslc and lavapipe
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq glslc mesa-vulkan-drivers libvulkan1 vulkan-tools > /dev/null
+          vulkaninfo --summary 2>/dev/null | grep -E "deviceName|deviceType" | head -4
+      - name: kernels vs CPU on lavapipe
+        env:
+          TESSERA_VULKAN_ALLOW_CPU: "1"
+        run: cargo test --release -p tessera-vulkan -- --nocapture
+      - name: hand back the SPIR-V
+        run: |
+          mkdir -p spv && cp target/release/build/tessera-vulkan-*/out/mv_*.spv spv/ && ls spv | wc -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vulkan-spv
+          path: spv
+          retention-days: 7

@@ -1,0 +1,144 @@
+#version 450
+// Tessera Vulkan kernel: y[b][row] = W[row] . x[b], W in its GGUF block layout (uploaded unchanged).
+// Built once per format with -DTYPE=<n> (glslc, in CI). Bytes are read from 32-bit words, so no 8/16-bit
+// storage extensions are needed (runs on any Vulkan 1.0 GPU, incl. phones and lavapipe).
+// 4 rows per workgroup, 32 threads per row, reduction in shared memory.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint rows; uint cols; uint w_off; uint nb; uint row0; } p;
+shared float red[128];
+
+uint byte_at(uint o) { uint a = p.w_off + o; return (w[a >> 2] >> ((a & 3u) * 8u)) & 0xffu; }
+float half_at(uint o) { return unpackHalf2x16(byte_at(o) | (byte_at(o + 1u) << 8)).x; }
+int sbyte(uint o) { int v = int(byte_at(o)); return v >= 128 ? v - 256 : v; }
+uint u32_at(uint o) { return byte_at(o) | (byte_at(o + 1u) << 8) | (byte_at(o + 2u) << 16) | (byte_at(o + 3u) << 24); }
+
+const int KV4[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+
+void scale_min_k4(uint j, uint q, out int d, out int m) {
+    if (j < 4u) { d = int(byte_at(q + j) & 63u); m = int(byte_at(q + j + 4u) & 63u); }
+    else {
+        d = int((byte_at(q + j + 4u) & 15u) | ((byte_at(q + j - 4u) >> 6) << 4));
+        m = int((byte_at(q + j + 4u) >> 4) | ((byte_at(q + j) >> 6) << 4));
+    }
+}
+
+#if TYPE == 0   // F32
+const uint QK = 1u, TS = 4u;
+float get(uint b, uint e) { return uintBitsToFloat(u32_at(b)); }
+#elif TYPE == 1 // F16
+const uint QK = 1u, TS = 2u;
+float get(uint b, uint e) { return half_at(b); }
+#elif TYPE == 30 // BF16
+const uint QK = 1u, TS = 2u;
+float get(uint b, uint e) { return uintBitsToFloat((byte_at(b) | (byte_at(b + 1u) << 8)) << 16); }
+#elif TYPE == 2 // Q4_0
+const uint QK = 32u, TS = 18u;
+float get(uint b, uint e) { uint q = e < 16u ? (byte_at(b + 2u + e) & 15u) : (byte_at(b + 2u + e - 16u) >> 4); return half_at(b) * float(int(q) - 8); }
+#elif TYPE == 3 // Q4_1
+const uint QK = 32u, TS = 20u;
+float get(uint b, uint e) { uint q = e < 16u ? (byte_at(b + 4u + e) & 15u) : (byte_at(b + 4u + e - 16u) >> 4); return half_at(b) * float(q) + half_at(b + 2u); }
+#elif TYPE == 6 // Q5_0
+const uint QK = 32u, TS = 22u;
+float get(uint b, uint e) {
+    uint qh = u32_at(b + 2u), j = e & 15u;
+    uint lo = e < 16u ? (byte_at(b + 6u + j) & 15u) : (byte_at(b + 6u + j) >> 4);
+    uint hi = e < 16u ? (((qh >> j) << 4) & 16u) : ((qh >> (j + 12u)) & 16u);
+    return half_at(b) * float(int(lo | hi) - 16); }
+#elif TYPE == 7 // Q5_1
+const uint QK = 32u, TS = 24u;
+float get(uint b, uint e) {
+    uint qh = u32_at(b + 4u), j = e & 15u;
+    uint lo = e < 16u ? (byte_at(b + 8u + j) & 15u) : (byte_at(b + 8u + j) >> 4);
+    uint hi = e < 16u ? (((qh >> j) << 4) & 16u) : ((qh >> (j + 12u)) & 16u);
+    return half_at(b) * float(lo | hi) + half_at(b + 2u); }
+#elif TYPE == 8 // Q8_0
+const uint QK = 32u, TS = 34u;
+float get(uint b, uint e) { return half_at(b) * float(sbyte(b + 2u + e)); }
+#elif TYPE == 20 // IQ4_NL
+const uint QK = 32u, TS = 18u;
+float get(uint b, uint e) { uint q = e < 16u ? (byte_at(b + 2u + e) & 15u) : (byte_at(b + 2u + e - 16u) >> 4); return half_at(b) * float(KV4[q]); }
+#elif TYPE == 10 // Q2_K
+const uint QK = 256u, TS = 84u;
+float get(uint b, uint e) {
+    uint n = e >> 7, r = e & 127u, j = r >> 5, hf = (r >> 4) & 1u, l = r & 15u;
+    uint is = 8u * n + 2u * j + hf;
+    uint q = (byte_at(b + 16u + 32u * n + l + 16u * hf) >> (2u * j)) & 3u;
+    uint sc = byte_at(b + is);
+    return half_at(b + 80u) * float(sc & 15u) * float(q) - half_at(b + 82u) * float(sc >> 4); }
+#elif TYPE == 11 // Q3_K
+const uint QK = 256u, TS = 110u;
+float get(uint b, uint e) {
+    uint n = e >> 7, r = e & 127u, j = r >> 5, hf = (r >> 4) & 1u, l = r & 15u;
+    uint is = 8u * n + 2u * j + hf, i4 = is & 3u, sb = b + 96u, s;
+    if (is < 4u) s = (byte_at(sb + i4) & 15u) | ((byte_at(sb + 8u + i4) & 3u) << 4);
+    else if (is < 8u) s = (byte_at(sb + 4u + i4) & 15u) | (((byte_at(sb + 8u + i4) >> 2) & 3u) << 4);
+    else if (is < 12u) s = (byte_at(sb + i4) >> 4) | (((byte_at(sb + 8u + i4) >> 4) & 3u) << 4);
+    else s = (byte_at(sb + 4u + i4) >> 4) | (((byte_at(sb + 8u + i4) >> 6) & 3u) << 4);
+    uint idx = l + 16u * hf, m = 1u << (4u * n + j);
+    int v = int((byte_at(b + 32u + 32u * n + idx) >> (2u * j)) & 3u) - ((byte_at(b + idx) & m) != 0u ? 0 : 4);
+    return half_at(b + 108u) * float(int(s) - 32) * float(v); }
+#elif TYPE == 12 // Q4_K
+const uint QK = 256u, TS = 144u;
+float get(uint b, uint e) {
+    uint g = e >> 6, l = e & 63u; int sc, mn;
+    scale_min_k4(2u * g + (l >= 32u ? 1u : 0u), b + 4u, sc, mn);
+    uint q = l < 32u ? (byte_at(b + 16u + 32u * g + l) & 15u) : (byte_at(b + 16u + 32u * g + l - 32u) >> 4);
+    return half_at(b) * float(sc) * float(q) - half_at(b + 2u) * float(mn); }
+#elif TYPE == 13 // Q5_K
+const uint QK = 256u, TS = 176u;
+float get(uint b, uint e) {
+    uint g = e >> 6, l = e & 63u, ll = l & 31u; int sc, mn;
+    scale_min_k4(2u * g + (l >= 32u ? 1u : 0u), b + 4u, sc, mn);
+    uint q = l < 32u ? (byte_at(b + 48u + 32u * g + ll) & 15u) : (byte_at(b + 48u + 32u * g + ll) >> 4);
+    uint bit = l < 32u ? (1u << (2u * g)) : (2u << (2u * g));
+    if ((byte_at(b + 16u + ll) & bit) != 0u) q += 16u;
+    return half_at(b) * float(sc) * float(q) - half_at(b + 2u) * float(mn); }
+#elif TYPE == 14 // Q6_K
+const uint QK = 256u, TS = 210u;
+float get(uint b, uint e) {
+    uint n = e >> 7, r = e & 127u, g = r >> 5, l = r & 31u;
+    uint ql = b + 64u * n, qh = b + 128u + 32u * n;
+    uint lo = (g & 1u) != 0u ? byte_at(ql + l + 32u) : byte_at(ql + l);
+    lo = (g & 2u) != 0u ? (lo >> 4) : (lo & 15u);
+    uint hi = (byte_at(qh + l) >> (2u * g)) & 3u;
+    int q = int(lo | (hi << 4)) - 32;
+    return half_at(b + 208u) * float(sbyte(b + 192u + 8u * n + (l >> 4) + 2u * g)) * float(q); }
+#elif TYPE == 23 // IQ4_XS
+const uint QK = 256u, TS = 136u;
+float get(uint b, uint e) {
+    uint ib = e >> 5, j = e & 31u;
+    uint sh = byte_at(b + 2u) | (byte_at(b + 3u) << 8);
+    int ls = int(((byte_at(b + 4u + ib / 2u) >> (4u * (ib & 1u))) & 15u) | (((sh >> (2u * ib)) & 3u) << 4));
+    uint q = j < 16u ? (byte_at(b + 8u + 16u * ib + j) & 15u) : (byte_at(b + 8u + 16u * ib + j - 16u) >> 4);
+    return half_at(b) * float(ls - 32) * float(KV4[q]); }
+#else
+#error unknown TYPE
+#endif
+
+void main() {
+    uint t = gl_LocalInvocationID.x, lane = t & 31u;
+    uint row = p.row0 + gl_WorkGroupID.x * 4u + (t >> 5), bat = gl_WorkGroupID.y;
+    float sum = 0.0;
+    if (row < p.rows) {
+        uint nblk = p.cols / QK;
+        uint rbase = row * nblk * TS, xb = bat * p.cols;
+        if (QK == 1u) {
+            for (uint i = lane; i < p.cols; i += 32u) sum += get(rbase + i * TS, 0u) * x[xb + i];
+        } else {
+            for (uint i = 0u; i < nblk; i++) {
+                uint blk = rbase + i * TS;
+                for (uint e = lane; e < QK; e += 32u) sum += get(blk, e) * x[xb + i * QK + e];
+            }
+        }
+    }
+    red[t] = sum;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1) {
+        if (lane < s) red[t] += red[t + s];
+        barrier();
+    }
+    if (lane == 0u && row < p.rows) y[bat * p.rows + row] = red[t];
+}

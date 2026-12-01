@@ -656,17 +656,24 @@ fn add(x: &mut [f32], b: Option<&[f32]>) {
     }
 }
 
-/// The GPU to use: TESSERA_GPU=off disables it; otherwise the first NVIDIA GPU if there is one (Vulkan next).
+/// The GPU to use. TESSERA_GPU=off | cuda | vulkan; by default CUDA when there is an NVIDIA GPU, else Vulkan.
 pub fn gpu_auto() -> (Option<Arc<dyn Backend>>, String) {
-    match std::env::var("TESSERA_GPU").as_deref() {
-        Ok("off") | Ok("cpu") | Ok("none") => return (None, "GPU off (TESSERA_GPU)".into()),
-        _ => {}
+    let want = std::env::var("TESSERA_GPU").unwrap_or_default();
+    if matches!(want.as_str(), "off" | "cpu" | "none") {
+        return (None, "GPU off (TESSERA_GPU)".into());
     }
-    match tessera_cuda::Cuda::open(0) {
-        Ok(c) => {
-            let name = c.name();
-            (Some(Arc::new(c)), name)
+    let mut why = Vec::new();
+    if want != "vulkan" {
+        match tessera_cuda::Cuda::open(0) {
+            Ok(c) => return (Some(Arc::new(c) as Arc<dyn Backend>), String::new()),
+            Err(e) => why.push(e),
         }
-        Err(e) => (None, format!("no GPU: {e}")),
     }
+    if want != "cuda" {
+        match tessera_vulkan::Vulkan::open() {
+            Ok(v) => return (Some(Arc::new(v) as Arc<dyn Backend>), String::new()),
+            Err(e) => why.push(e),
+        }
+    }
+    (None, format!("CPU only ({})", why.join("; ")))
 }
