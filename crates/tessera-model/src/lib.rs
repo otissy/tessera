@@ -1130,7 +1130,8 @@ impl<'m> Session<'m> {
                 for (gv, uv) in row.iter_mut().zip(&u[b * ff..(b + 1) * ff]) {
                     *gv = if gelu { ops::gelu(*gv) } else { ops::silu(*gv) } * uv;
                 }
-                unsafe { hsh.slice(b, 1) }[0].set(row);
+                let h = unsafe { hsh.slice(b, 1) };
+                h[0].set(row);
             });
         }
         let refs: Vec<&Act> = hs.iter().collect();
