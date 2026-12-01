@@ -126,7 +126,7 @@ jobs:
         run: cargo test --release -p tessera-vulkan -- --nocapture
       - name: hand back the SPIR-V
         run: |
-          mkdir -p spv && cp target/release/build/tessera-vulkan-*/out/mv_*.spv spv/ && ls spv | wc -l
+          mkdir -p spv && find target -name 'mv_*.spv' -path '*tessera-vulkan*' -exec cp {} spv/ \; && ls spv | wc -l
       - uses: actions/upload-artifact@v4
         with:
           name: vulkan-spv
