@@ -1,0 +1,105 @@
+#version 450
+// Tessera Vulkan whole-layer kernels, addressed by raw GPU addresses (buffer device address, Vulkan 1.2), so they
+// mirror the CUDA kernels one to one. Built once per operation with -DOP=<n>.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+
+#if OP == 1 // rms_norm: one workgroup (256) per row of n
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t x; uint64_t w; uint64_t o; int n; float eps; } p;
+shared float red[256];
+void main() {
+    F x = F(p.x), w = F(p.w), o = F(p.o);
+    uint row = gl_WorkGroupID.x, t = gl_LocalInvocationID.x, base = row * uint(p.n);
+    float s = 0.0;
+    for (uint i = t; i < uint(p.n); i += 256u) { float v = x.v[base + i]; s += v * v; }
+    red[t] = s;
+    barrier();
+    for (uint k = 128u; k > 0u; k >>= 1) { if (t < k) red[t] += red[t + k]; barrier(); }
+    float scale = inversesqrt(red[0] / float(p.n) + p.eps);
+    barrier();
+    for (uint i = t; i < uint(p.n); i += 256u) o.v[base + i] = x.v[base + i] * scale * w.v[i];
+}
+#elif OP == 2 // rope: invocation = (pair, head, token)
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { uint64_t x; uint64_t ff; int heads; int hd; int n_dims; int pos0; float pscale; float base; int neox; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x, h = gl_WorkGroupID.y, b = gl_WorkGroupID.z;
+    if (i >= uint(p.n_dims / 2)) return;
+    F x = F(p.x);
+    uint v = (b * uint(p.heads) + h) * uint(p.hd);
+    float theta = float(p.pos0 + int(b)) * p.pscale * pow(p.base, -(2.0 * float(i)) / float(p.n_dims));
+    if (p.ff != 0ul) theta /= F(p.ff).v[i];
+    float s = sin(theta), c = cos(theta);
+    uint a = p.neox != 0 ? i : 2u * i, bb = p.neox != 0 ? i + uint(p.n_dims / 2) : 2u * i + 1u;
+    float x0 = x.v[v + a], x1 = x.v[v + bb];
+    x.v[v + a] = x0 * c - x1 * s;
+    x.v[v + bb] = x0 * s + x1 * c;
+}
+#elif OP == 3 // attention: one workgroup (128) per (head, token)
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P { uint64_t q; uint64_t kc; uint64_t vc; uint64_t o; uint64_t sc;
+    int n_head; int group; int hd; int kv_dim; int pos0; int window; float scale; int n_ctx; } p;
+shared float red[128];
+void main() {
+    F q = F(p.q), kc = F(p.kc), vc = F(p.vc), o = F(p.o), sc = F(p.sc);
+    int h = int(gl_WorkGroupID.x), b = int(gl_WorkGroupID.y), kh = h / p.group, t = int(gl_LocalInvocationID.x);
+    int pos = p.pos0 + b;
+    int first = p.window > 0 ? max(0, pos + 1 - p.window) : 0;
+    int n = pos + 1 - first;
+    uint qb = uint((b * p.n_head + h) * p.hd), sb = uint((b * p.n_head + h) * p.n_ctx);
+    float mx = -1e30;
+    for (int i = t; i < n; i += 128) {
+        uint kb = uint((first + i) * p.kv_dim + kh * p.hd);
+        float s = 0.0;
+        for (int d = 0; d < p.hd; ++d) s += q.v[qb + uint(d)] * kc.v[kb + uint(d)];
+        s *= p.scale;
+        sc.v[sb + uint(i)] = s;
+        mx = max(mx, s);
+    }
+    red[t] = mx;
+    barrier();
+    for (int k = 64; k > 0; k >>= 1) { if (t < k) red[t] = max(red[t], red[t + k]); barrier(); }
+    mx = red[0];
+    barrier();
+    float sum = 0.0;
+    for (int i = t; i < n; i += 128) { float e = exp(sc.v[sb + uint(i)] - mx); sc.v[sb + uint(i)] = e; sum += e; }
+    red[t] = sum;
+    barrier();
+    for (int k = 64; k > 0; k >>= 1) { if (t < k) red[t] += red[t + k]; barrier(); }
+    float inv = 1.0 / red[0];
+    barrier();
+    for (int d = t; d < p.hd; d += 128) {
+        float acc = 0.0;
+        for (int i = 0; i < n; ++i) acc += sc.v[sb + uint(i)] * vc.v[uint((first + i) * p.kv_dim + kh * p.hd + d)];
+        o.v[qb + uint(d)] = acc * inv;
+    }
+}
+#elif OP == 4 // add: x += y
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t x; uint64_t y; int n; } p;
+void main() { uint i = gl_GlobalInvocationID.x; if (i < uint(p.n)) { F x = F(p.x); x.v[i] += F(p.y).v[i]; } }
+#elif OP == 5 // add_bias: x[i] += bias[i % n]
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t x; uint64_t bias; int n; int total; } p;
+void main() { uint i = gl_GlobalInvocationID.x; if (i < uint(p.total)) { F x = F(p.x); x.v[i] += F(p.bias).v[i % uint(p.n)]; } }
+#elif OP == 6 // glu: g = act(g) * u
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t g; uint64_t u; int n; int gelu; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(p.n)) return;
+    F g = F(p.g);
+    float x = g.v[i];
+    float a = p.gelu != 0 ? 0.5 * x * (1.0 + tanh(0.7978846 * x * (1.0 + 0.044715 * x * x))) : x / (1.0 + exp(-x));
+    g.v[i] = a * F(p.u).v[i];
+}
+#elif OP == 7 // store_kv: cache[pos0 * n + i] = src[i]
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t src; uint64_t cache; int n; int pos0; int total; } p;
+void main() { uint i = gl_GlobalInvocationID.x; if (i < uint(p.total)) { F c = F(p.cache); c.v[uint(p.pos0 * p.n) + i] = F(p.src).v[i]; } }
+#else
+#error unknown OP
+#endif

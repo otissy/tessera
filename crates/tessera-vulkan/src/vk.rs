@@ -365,3 +365,35 @@ fns! {
 
 pub type GetInstanceProcAddr = unsafe extern "system" fn(Instance, *const c_char) -> Option<PFN>;
 pub type CreateInstance = unsafe extern "system" fn(*const InstanceCreateInfo, *const c_void, *mut Instance) -> VkResult;
+
+// ---- Vulkan 1.2 buffer device address (raw GPU pointers in shaders) ----
+pub const API_1_2: u32 = (1 << 22) | (2 << 12);
+pub const ST_BDA_FEATURES: u32 = 1000257000;
+pub const ST_MEMORY_ALLOCATE_FLAGS_INFO: u32 = 1000060000;
+pub const ST_BUFFER_DEVICE_ADDRESS_INFO: u32 = 1000244001;
+pub const BUF_DEVICE_ADDRESS: u32 = 0x20000;
+pub const MEM_ALLOC_DEVICE_ADDRESS: u32 = 0x2;
+pub const ACCESS_TRANSFER_READ: u32 = 0x800;
+
+#[repr(C)]
+pub struct BdaFeatures {
+    pub sType: u32,
+    pub pNext: *mut c_void,
+    pub bufferDeviceAddress: u32,
+    pub bufferDeviceAddressCaptureReplay: u32,
+    pub bufferDeviceAddressMultiDevice: u32,
+}
+#[repr(C)]
+pub struct MemoryAllocateFlagsInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub deviceMask: u32,
+}
+#[repr(C)]
+pub struct BufferDeviceAddressInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub buffer: Handle,
+}
+pub type GetBufferDeviceAddress = unsafe extern "system" fn(Device, *const BufferDeviceAddressInfo) -> u64;

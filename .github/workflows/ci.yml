@@ -124,6 +124,20 @@ jobs:
         env:
           TESSERA_VULKAN_ALLOW_CPU: "1"
         run: cargo test --release -p tessera-vulkan -- --nocapture
+      - name: a real model on lavapipe (whole forward pass on Vulkan) vs the CPU
+        env:
+          TESSERA_VULKAN_ALLOW_CPU: "1"
+        run: |
+          cargo build --release -p tessera-llm
+          mkdir -p models
+          curl -sfL --retry 3 -o models/stories15M-q4_0.gguf https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories15M-q4_0.gguf
+          cpu=$(TESSERA_GPU=off target/release/tessera run models/stories15M-q4_0.gguf -n 24 --no-display-prompt "Once upon a time" 2>/dev/null)
+          gpu=$(TESSERA_GPU=vulkan target/release/tessera run models/stories15M-q4_0.gguf -n 24 --no-display-prompt "Once upon a time" 2>vk.err)
+          cat vk.err
+          echo "cpu:    $cpu"
+          echo "vulkan: $gpu"
+          grep -q "whole forward pass" vk.err || { echo "::error::Vulkan did not take the whole-layer path"; exit 1; }
+          [ "$cpu" = "$gpu" ] || { echo "::error::Vulkan output differs from the CPU"; exit 1; }
       - name: hand back the SPIR-V
         run: |
           mkdir -p spv && find target -name 'mv_*.spv' -path '*tessera-vulkan*' -exec cp {} spv/ \; && ls spv | wc -l
