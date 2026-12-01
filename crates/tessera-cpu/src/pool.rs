@@ -3,7 +3,7 @@
 //! then sleep. `run(n, f)` calls f(0..n) spread over all threads, the caller included, and returns when all are done.
 
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 
 struct Job<'a> {
     f: &'a (dyn Fn(usize) + Sync),
@@ -150,24 +150,63 @@ fn worker(sh: &Shared) {
     }
 }
 
-impl Drop for Pool {
-    fn drop(&mut self) {
+impl Pool {
+    /// Let the worker threads exit.
+    pub fn shutdown(&self) {
         self.shared.stop.store(true, SeqCst);
         let _g = self.shared.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.shared.cv.notify_all();
     }
 }
 
-static GLOBAL: OnceLock<Pool> = OnceLock::new();
-
-/// Start the shared pool with `threads` threads (first call wins).
-pub fn init(threads: usize) -> &'static Pool {
-    GLOBAL.get_or_init(|| Pool::new(threads))
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
-/// The shared pool (all cores if `init` wasn't called).
+static GLOBAL: AtomicPtr<Pool> = AtomicPtr::new(std::ptr::null_mut());
+static SWAP: Mutex<()> = Mutex::new(());
+
+/// Number of CPUs the OS gives this process.
+pub fn cpus() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get())
+}
+
+/// Start the shared pool with `threads` threads (if it isn't running yet).
+pub fn init(threads: usize) -> &'static Pool {
+    let _g = SWAP.lock().unwrap_or_else(|e| e.into_inner());
+    let p = GLOBAL.load(SeqCst);
+    if !p.is_null() {
+        // SAFETY: pools in GLOBAL are leaked, never freed
+        return unsafe { &*p };
+    }
+    let new: &'static Pool = Box::leak(Box::new(Pool::new(threads)));
+    GLOBAL.store(new as *const Pool as *mut Pool, SeqCst);
+    new
+}
+
+/// Replace the shared pool with one of `threads` threads (the tuner tries several). Must not be called while a
+/// forward pass runs; the old pool's threads exit (its small struct is leaked on purpose).
+pub fn resize(threads: usize) -> &'static Pool {
+    let _g = SWAP.lock().unwrap_or_else(|e| e.into_inner());
+    let new: &'static Pool = Box::leak(Box::new(Pool::new(threads)));
+    let old = GLOBAL.swap(new as *const Pool as *mut Pool, SeqCst);
+    if !old.is_null() {
+        // SAFETY: leaked pool, still valid
+        unsafe { (*old).shutdown() };
+    }
+    new
+}
+
+/// The shared pool (all CPUs if `init` wasn't called).
 pub fn global() -> &'static Pool {
-    GLOBAL.get_or_init(|| Pool::new(std::thread::available_parallelism().map_or(4, |n| n.get())))
+    let p = GLOBAL.load(SeqCst);
+    if !p.is_null() {
+        // SAFETY: pools in GLOBAL are leaked, never freed
+        return unsafe { &*p };
+    }
+    init(cpus())
 }
 
 /// A raw pointer that may be shared between pool tasks writing disjoint parts.

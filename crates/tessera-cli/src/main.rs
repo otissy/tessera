@@ -3,6 +3,8 @@
 //!   tessera tokenize <model.gguf> <text>               token ids, like llama.cpp's llama-tokenize --ids
 //!   tessera run      <model.gguf> [options] <prompt>   generate text (greedy by default, like llama-simple)
 
+mod tune;
+
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
@@ -16,6 +18,7 @@ const USAGE: &str = "usage:
   tessera inspect  <model.gguf>
   tessera tokenize <model.gguf> <text>
   tessera bench    <model.gguf> [-p prompt_tokens] [-n gen_tokens] [--threads n]
+  tessera tune     <model.gguf> [--quick]   (try setups on this machine, remember the fastest)
   tessera check    <model.gguf> <prompt> <continuation>   (how Tessera ranks each token of another engine's text)
   tessera run      <model.gguf> [-n tokens] [--temp t] [--top-k k] [--top-p p] [--seed s] [--ctx n] [--threads n] [--no-display-prompt] <prompt>";
 
@@ -27,6 +30,7 @@ fn main() -> ExitCode {
         Some("run") if args.len() >= 3 => run(&args[1..]),
         Some("bench") if args.len() >= 2 => bench(&args[1..]),
         Some("check") if args.len() == 4 => check(&args[1], &args[2], &args[3]),
+        Some("tune") if args.len() >= 2 => tune::run(&args[1..]),
         Some("--version") | Some("-V") => {
             println!("tessera {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -81,6 +85,7 @@ fn check(model: &str, prompt: &str, cont: &str) -> Result<(), String> {
 fn bench(args: &[String]) -> Result<(), String> {
     let (mut pp, mut tg) = (128usize, 32usize);
     let mut threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut threads_given = false;
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
         let v = it.next().ok_or_else(|| format!("{a} needs a value"))?;
@@ -88,18 +93,30 @@ fn bench(args: &[String]) -> Result<(), String> {
         match a.as_str() {
             "-p" => pp = n,
             "-n" => tg = n,
-            "--threads" | "-t" => threads = n.max(1),
+            "--threads" | "-t" => {
+                threads = n.max(1);
+                threads_given = true;
+            }
             _ => return Err(format!("unknown option {a}")),
         }
     }
     let model = Model::open(&args[0])?;
-    let mut sess = Session::new(&model, pp + tg + 1, threads);
+    let tuned = if threads_given { None } else { tune::load(Path::new(&args[0])) };
+    let mut sess = Session::new(&model, pp + tg + 1, tuned.map_or(threads, |t| t.threads_pp));
+    if let Some(t) = &tuned {
+        tune::apply(&mut sess, t);
+    }
     let start = model.tokenizer.bos.unwrap_or(1) as usize;
     let nv = model.hp.n_vocab;
     let prompt: Vec<u32> = (0..pp).map(|i| ((start + i * 7) % nv) as u32).collect();
     let t = Instant::now();
     sess.forward_batch(&prompt)?;
     let pp_s = t.elapsed().as_secs_f64();
+    if let Some(tu) = &tuned {
+        if tessera_cpu::pool::global().threads() != tu.threads_tg {
+            tessera_cpu::pool::resize(tu.threads_tg);
+        }
+    }
     let t = Instant::now();
     let mut next = 1u32;
     for _ in 0..tg {
@@ -136,6 +153,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let (mut n_predict, mut temp, mut top_k, mut top_p, mut seed) = (64usize, 0.0f32, 40usize, 0.95f32, 1u64);
     let mut ctx: Option<usize> = None;
     let mut threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut threads_given = false;
     let mut prompt: Option<&str> = None;
     let mut show_prompt = true;
     let mut it = args[1..].iter();
@@ -150,7 +168,10 @@ fn run(args: &[String]) -> Result<(), String> {
             "--seed" => seed = num(val("--seed")?, "--seed")? as u64,
             "--ctx" => ctx = Some(num(val("--ctx")?, "--ctx")? as usize),
             "--no-display-prompt" => show_prompt = false,
-            "--threads" | "-t" => threads = num(val("--threads")?, "--threads")?.max(1.0) as usize,
+            "--threads" | "-t" => {
+                threads = num(val("--threads")?, "--threads")?.max(1.0) as usize;
+                threads_given = true;
+            }
             s if s.starts_with('-') && s.len() > 1 => return Err(format!("unknown option {s}\n{USAGE}")),
             s => prompt = Some(s),
         }
@@ -168,7 +189,13 @@ fn run(args: &[String]) -> Result<(), String> {
         return Err("the prompt gave no tokens".into());
     }
     let n_ctx = ctx.unwrap_or(ids.len() + n_predict).min(model.hp.ctx_train.max(ids.len() + 1));
-    let mut sess = Session::new(&model, n_ctx, threads);
+    let tuned = if threads_given { None } else { tune::load(Path::new(model_path)) };
+    let (pp_threads, tg_threads) = tuned.map_or((threads, threads), |t| (t.threads_pp, t.threads_tg));
+    let mut sess = Session::new(&model, n_ctx, pp_threads);
+    if let Some(t) = &tuned {
+        tune::apply(&mut sess, t);
+        eprintln!("tessera: tuned settings: {} threads for prompts, {} for generating, batch {}", t.threads_pp, t.threads_tg, t.batch);
+    }
     let mut sampler = Sampler::new(temp, top_k, top_p, seed);
     let load = t0.elapsed();
 
@@ -181,6 +208,9 @@ fn run(args: &[String]) -> Result<(), String> {
     let t1 = Instant::now();
     let mut logits = sess.forward_batch(&ids)?.to_vec();
     let prompt_time = t1.elapsed();
+    if tessera_cpu::pool::global().threads() != tg_threads {
+        tessera_cpu::pool::resize(tg_threads);
+    }
     let t2 = Instant::now();
     let mut generated = 0;
     for _ in 0..n_predict {

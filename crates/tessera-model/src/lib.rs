@@ -246,6 +246,8 @@ pub struct Session<'m> {
     m: &'m Model,
     pub n_ctx: usize,
     pub pos: usize,
+    /// prompt tokens per forward pass (weights are read once per batch)
+    pub batch: usize,
     k_cache: Vec<Vec<f32>>,
     v_cache: Vec<Vec<f32>>,
     logits: Vec<f32>,
@@ -261,6 +263,7 @@ impl<'m> Session<'m> {
             m,
             n_ctx,
             pos: 0,
+            batch: MAX_BATCH,
             k_cache: (0..hp.n_layer).map(|_| vec![0.0; n_ctx * kv_dim]).collect(),
             v_cache: (0..hp.n_layer).map(|_| vec![0.0; n_ctx * kv_dim]).collect(),
             logits: vec![0.0; hp.n_vocab],
@@ -278,7 +281,7 @@ impl<'m> Session<'m> {
 
     /// Feed several tokens (a prompt); returns the logits after the last one.
     pub fn forward_batch(&mut self, tokens: &[u32]) -> std::result::Result<&[f32], String> {
-        for chunk in tokens.chunks(MAX_BATCH) {
+        for chunk in tokens.chunks(self.batch.max(1)) {
             self.batch(chunk)?;
         }
         Ok(&self.logits[..])
