@@ -53,7 +53,7 @@ mod sys {
 impl Mmap {
     pub fn open(file: &File) -> io::Result<Mmap> {
         let len = file.metadata()?.len();
-        let len = usize::try_from(len).map_err(|_| io::Error::new(io::ErrorKind::Other, "file too large for this machine"))?;
+        let len = usize::try_from(len).map_err(|_| io::Error::other("file too large for this machine"))?;
         if len == 0 {
             return Ok(Mmap { ptr: std::ptr::null(), len: 0 });
         }

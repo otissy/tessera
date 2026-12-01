@@ -172,7 +172,6 @@ impl Model {
         }
         let output_norm = m.vec("output_norm.weight", n_embd)?;
         let rope_freqs = m.opt_vec("rope_freqs.weight", hp.rope_dims / 2)?;
-        drop(m);
         Ok(Model { map, gguf, arch, hp, tokenizer, embd, output, output_norm, rope_freqs, layers })
     }
 
