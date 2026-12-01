@@ -809,7 +809,7 @@ mod tests {
             buf.extend_from_slice(&w);
             let id_buf = v.upload(&buf).unwrap();
             let mut got = vec![0f32; nb * rows];
-            v.matmul(DevMat { buf: id_buf, offset: pad }, ty, rows, cols, &x, nb, &mut got).unwrap();
+            Backend::matmul(&v, DevMat { buf: id_buf, offset: pad }, ty, rows, cols, &x, nb, &mut got).unwrap();
             let f = tessera_cpu::quant::block_fn(ty).unwrap();
             for b in 0..nb {
                 for r in 0..rows {
