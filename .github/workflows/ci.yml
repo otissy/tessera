@@ -1,7 +1,9 @@
 name: ci
 on:
   push:
+    paths-ignore: ["**.md", "research/**"]
   pull_request:
+    paths-ignore: ["**.md", "research/**"]
 permissions:
   contents: read
 jobs:
