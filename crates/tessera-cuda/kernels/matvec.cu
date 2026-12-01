@@ -591,6 +591,45 @@ extern "C" __global__ void attention2_x(const float* q, const float* kc, const f
     attention2_at(q, kc, vc, out, scratch, n_head, group, hd, kv_dim, pp ? *pp : pos0, window, scale, n_ctx);
 }
 
+// ---- the key/value cache: f32 or f16 ----
+template <class KV> struct KVT;
+template <> struct KVT<float> {
+    static __device__ __forceinline__ float ld(const float* p) { return *p; }
+    static __device__ __forceinline__ void st(float* p, float v) { *p = v; }
+    // 8 values from a 32-byte aligned address
+    static __device__ __forceinline__ void ld8(const float* p, float* o) {
+        const float4 a = ((const float4*)p)[0], b = ((const float4*)p)[1];
+        o[0] = a.x; o[1] = a.y; o[2] = a.z; o[3] = a.w; o[4] = b.x; o[5] = b.y; o[6] = b.z; o[7] = b.w;
+    }
+    template <int C> static __device__ __forceinline__ void ldc(const float* p, float* o) {
+#pragma unroll
+        for (int j = 0; j < C; ++j) o[j] = p[j];
+    }
+};
+template <> struct KVT<__half> {
+    static __device__ __forceinline__ float ld(const __half* p) { return __half2float(*p); }
+    static __device__ __forceinline__ void st(__half* p, float v) { *p = __float2half(v); }
+    static __device__ __forceinline__ void ld8(const __half* p, float* o) {
+        const uint4 u = *(const uint4*)p;
+        const __half2* h = (const __half2*)&u;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f = __half22float2(h[i]);
+            o[2 * i] = f.x;
+            o[2 * i + 1] = f.y;
+        }
+    }
+    template <int C> static __device__ __forceinline__ void ldc(const __half* p, float* o) {
+        const __half2* h = (const __half2*)p;
+#pragma unroll
+        for (int j = 0; j < C / 2; ++j) {
+            const float2 f = __half22float2(h[j]);
+            o[2 * j] = f.x;
+            o[2 * j + 1] = f.y;
+        }
+    }
+};
+
 // ---- flash attention ----
 // One block (4 warps) per (KV head, tile of rows, key split). A row is one (token, query head) pair; the query heads
 // that share a KV head (grouped-query attention) sit in the same block, so every K/V tile is loaded once for all of
@@ -598,8 +637,8 @@ extern "C" __global__ void attention2_x(const float* q, const float* kc, const f
 // (online softmax), so scores never go to GPU memory. With n_split > 1 the keys are split across blocks and each
 // writes (unnormalised output, max, sum) to `part` for flash_combine.
 // Row r -> token b = r / group, head h = kv_head * group + r % group. Position from *pp when pp is set.
-template <int R, int BK, int HD>
-__device__ __forceinline__ void flash_attn_body(float* qs, float* ks, float* vs, const float* q, const float* kc, const float* vc,
+template <int R, int BK, int HD, class KV>
+__device__ __forceinline__ void flash_attn_body(float* qs, float* ks, float* vs, const float* q, const KV* kc, const KV* vc,
                                                 float* out, float* part, int nb, int n_head, int group, int hd, int kv_dim,
                                                 int pos0, int window, float scale, int n_split) {
     const int n_kv = n_head / group;
@@ -633,8 +672,8 @@ __device__ __forceinline__ void flash_attn_body(float* qs, float* ks, float* vs,
         for (int e = threadIdx.x; e < nk * hd; e += blockDim.x) {
             const int k = e / hd, d = e - k * hd;
             const size_t off = (size_t)(t0 + k) * kv_dim + kh * hd + d;
-            ks[k * (HD + 1) + d] = kc[off];
-            vs[k * HD + d] = vc[off];
+            ks[k * (HD + 1) + d] = KVT<KV>::ld(kc + off);
+            vs[k * HD + d] = KVT<KV>::ld(vc + off);
         }
         __syncthreads();
 #pragma unroll
@@ -703,17 +742,20 @@ __device__ __forceinline__ void flash_attn_body(float* qs, float* ks, float* vs,
     }
 }
 
-#define FLASH(HD, R, BK)                                                                                                    \
-    extern "C" __global__ void __launch_bounds__(128) flash_attn_##HD(                                                     \
-        const float* q, const float* kc, const float* vc, float* out, float* part, int nb, int n_head, int group, int hd,   \
+#define FLASH(HD, R, BK, NAME, KV)                                                                                          \
+    extern "C" __global__ void __launch_bounds__(128) NAME(                                                                 \
+        const float* q, const KV* kc, const KV* vc, float* out, float* part, int nb, int n_head, int group, int hd,         \
         int kv_dim, int pos0, const int* pp, int window, float scale, int n_split) {                                       \
         __shared__ float qs[4 * R * HD], ks[BK * (HD + 1)], vs[BK * HD];                                                   \
-        flash_attn_body<R, BK, HD>(qs, ks, vs, q, kc, vc, out, part, nb, n_head, group, hd, kv_dim, pp ? *pp : pos0, window, \
-                                   scale, n_split);                                                                         \
+        flash_attn_body<R, BK, HD, KV>(qs, ks, vs, q, kc, vc, out, part, nb, n_head, group, hd, kv_dim, pp ? *pp : pos0,    \
+                                       window, scale, n_split);                                                             \
     }
-FLASH(64, 8, 32)
-FLASH(128, 4, 32)
-FLASH(256, 2, 16)
+FLASH(64, 8, 32, flash_attn_64, float)
+FLASH(128, 4, 32, flash_attn_128, float)
+FLASH(256, 2, 16, flash_attn_256, float)
+FLASH(64, 8, 32, flash_attn_h_64, __half)
+FLASH(128, 4, 32, flash_attn_h_128, __half)
+FLASH(256, 2, 16, flash_attn_h_256, __half)
 
 // Merge the key splits: one warp per row; `stride` = HD + 2 of the flash kernel that wrote `part`.
 extern "C" __global__ void flash_combine(const float* part, float* out, int rows, int hd, int n_split, int stride) {
@@ -760,10 +802,11 @@ extern "C" __global__ void add_rms_norm(float* x, const float* y, const float* w
 // Everything between the q/k/v products and attention, for nb tokens: biases (optional), RMS norm per head of q and k
 // (optional), rope on q and k (n_dims 0: none), then k and v into the caches at the token's position. One block
 // (128 threads) per (head slot, token): slots below n_head are query heads, the others key/value heads. hd <= 256.
-extern "C" __global__ void qkv_post(float* q, const float* k, const float* v, float* kc, float* vc, const float* bq,
-                                    const float* bk, const float* bv, const float* qn, const float* kn, int n_head, int n_kv,
-                                    int hd, int n_dims, int pos0, const int* pp, float pscale, float base, const float* ff,
-                                    int neox, float mscale, float eps) {
+template <class KV>
+__device__ __forceinline__ void qkv_post_body(float* q, const float* k, const float* v, KV* kc, KV* vc, const float* bq,
+                                              const float* bk, const float* bv, const float* qn, const float* kn, int n_head,
+                                              int n_kv, int hd, int n_dims, int pos0, const int* pp, float pscale, float base,
+                                              const float* ff, int neox, float mscale, float eps, float* buf, float* red) {
     const int slot = blockIdx.x, b = blockIdx.y, t = threadIdx.x, bd = blockDim.x;
     const int pos = (pp ? *pp : pos0) + b;
     const bool isq = slot < n_head;
@@ -771,8 +814,6 @@ extern "C" __global__ void qkv_post(float* q, const float* k, const float* v, fl
     const float* src = isq ? q + ((size_t)b * n_head + h) * hd : k + ((size_t)b * n_kv + h) * hd;
     const float* bias = isq ? bq : bk;
     const float* nw = isq ? qn : kn;
-    __shared__ float buf[256];
-    __shared__ float red[128];
     for (int d = t; d < hd; d += bd) buf[d] = src[d] + (bias ? bias[h * hd + d] : 0.f);
     __syncthreads();
     if (nw) {
@@ -808,11 +849,24 @@ extern "C" __global__ void qkv_post(float* q, const float* k, const float* v, fl
         const size_t row = (size_t)pos * n_kv * hd + (size_t)h * hd;
         const float* vs = v + ((size_t)b * n_kv + h) * hd;
         for (int d = t; d < hd; d += bd) {
-            kc[row + d] = buf[d];
-            vc[row + d] = vs[d] + (bv ? bv[h * hd + d] : 0.f);
+            KVT<KV>::st(kc + row + d, buf[d]);
+            KVT<KV>::st(vc + row + d, vs[d] + (bv ? bv[h * hd + d] : 0.f));
         }
     }
 }
+
+#define QKV_POST(NAME, KV)                                                                                               \
+    extern "C" __global__ void NAME(float* q, const float* k, const float* v, KV* kc, KV* vc, const float* bq,          \
+                                    const float* bk, const float* bv, const float* qn, const float* kn, int n_head,      \
+                                    int n_kv, int hd, int n_dims, int pos0, const int* pp, float pscale, float base,     \
+                                    const float* ff, int neox, float mscale, float eps) {                               \
+        __shared__ float buf[256];                                                                                       \
+        __shared__ float red[128];                                                                                       \
+        qkv_post_body<KV>(q, k, v, kc, vc, bq, bk, bv, qn, kn, n_head, n_kv, hd, n_dims, pos0, pp, pscale, base, ff,     \
+                          neox, mscale, eps, buf, red);                                                                  \
+    }
+QKV_POST(qkv_post, float)
+QKV_POST(qkv_post_h, __half)
 
 // ---- mixture of experts on the GPU (no trip to the CPU: the chosen experts stay in GPU memory) ----
 
@@ -941,3 +995,160 @@ extern "C" __global__ void moe_combine(const float* y, const float* wts, float* 
     for (int j = 0; j < k; ++j) a += wts[b * k + j] * y[((size_t)b * k + j) * n + d];
     out[i] = a;
 }
+
+// ---- flash attention for generation (a few rows per KV head) ----
+// One block (4 warps) per (KV head, key split). The rows (token, query head pairs of this KV head, at most 8) are
+// all in every warp; the warps take different keys (lane = key), so all 128 threads work. Each lane reads its key's
+// row once for all rows; values are read by dimension (lane = dims) for every key of the step. At the end the four
+// warps' (max, sum, output) are merged in shared memory; with n_split > 1 the result goes to `part` for flash_combine.
+#define DEC_ROWS 8
+template <int HD, class KV>
+__device__ __forceinline__ void flash_decode_body(float* qs, float* mrg, const float* q, const KV* kc, const KV* vc, float* out,
+                                                  float* part, int nb, int n_head, int group, int hd, int kv_dim, int pos0,
+                                                  int window, float scale, int n_split) {
+    constexpr int C = HD / 32;  // value dims per lane
+    const int n_kv = n_head / group;
+    const int kh = blockIdx.x % n_kv, split = blockIdx.x / n_kv;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int rows = nb * group;  // <= DEC_ROWS
+    for (int e = threadIdx.x; e < rows * hd; e += blockDim.x) {
+        const int r = e / hd, d = e - r * hd;
+        const int b = r / group, h = kh * group + r % group;
+        qs[r * HD + d] = q[((size_t)b * n_head + h) * hd + d] * scale;
+    }
+    __syncthreads();
+    const int khi = pos0 + nb - 1;
+    const int klo = window > 0 ? max(0, pos0 + 1 - window) : 0;
+    const int per = (khi + 1 - klo + n_split - 1) / n_split;
+    const int k0 = klo + split * per, k1 = min(khi + 1, k0 + per);
+    float m[DEC_ROWS], l[DEC_ROWS], acc[DEC_ROWS][C];
+#pragma unroll
+    for (int r = 0; r < DEC_ROWS; ++r) {
+        m[r] = -1e30f;
+        l[r] = 0.f;
+#pragma unroll
+        for (int j = 0; j < C; ++j) acc[r][j] = 0.f;
+    }
+    const int d0 = lane * C;  // this lane's value dims
+    for (int t0 = k0 + warp * 32; t0 < k1; t0 += 128) {
+        const int t = t0 + lane;
+        float s[DEC_ROWS];
+#pragma unroll
+        for (int r = 0; r < DEC_ROWS; ++r) s[r] = -1e30f;
+        if (t < k1) {
+            const KV* kr = kc + (size_t)t * kv_dim + (size_t)kh * hd;
+            float a[DEC_ROWS];
+#pragma unroll
+            for (int r = 0; r < DEC_ROWS; ++r) a[r] = 0.f;
+            for (int d = 0; d < hd; d += 8) {
+                float kv[8];
+                KVT<KV>::ld8(kr + d, kv);
+#pragma unroll
+                for (int r = 0; r < DEC_ROWS; ++r) {
+                    if (r < rows) {
+                        const float4 x = *(const float4*)(qs + r * HD + d), y = *(const float4*)(qs + r * HD + d + 4);
+                        a[r] += x.x * kv[0] + x.y * kv[1] + x.z * kv[2] + x.w * kv[3] + y.x * kv[4] + y.y * kv[5] + y.z * kv[6] + y.w * kv[7];
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < DEC_ROWS; ++r) {
+                if (r < rows) {
+                    const int pos = pos0 + r / group;
+                    const int lo = window > 0 ? pos + 1 - window : 0;
+                    if (t <= pos && t >= lo) s[r] = a[r];
+                }
+            }
+        }
+        const int nk = min(32, k1 - t0);
+        float p[DEC_ROWS];
+#pragma unroll
+        for (int r = 0; r < DEC_ROWS; ++r) {
+            p[r] = 0.f;
+            if (r < rows) {
+                float mx = s[r];
+                for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
+                if (mx > -1e29f) {
+                    const float mn = fmaxf(m[r], mx);
+                    const float corr = __expf(m[r] - mn);
+                    p[r] = __expf(s[r] - mn);
+                    float ps = p[r];
+                    for (int o = 16; o > 0; o >>= 1) ps += __shfl_xor_sync(0xffffffff, ps, o);
+                    l[r] = l[r] * corr + ps;
+                    m[r] = mn;
+#pragma unroll
+                    for (int j = 0; j < C; ++j) acc[r][j] *= corr;
+                }
+            }
+        }
+        for (int k = 0; k < nk; ++k) {
+            float v[C];
+            if (d0 < hd) KVT<KV>::template ldc<C>(vc + (size_t)(t0 + k) * kv_dim + (size_t)kh * hd + d0, v);
+#pragma unroll
+            for (int r = 0; r < DEC_ROWS; ++r) {
+                if (r < rows) {
+                    const float pk = __shfl_sync(0xffffffff, p[r], k);
+                    if (d0 < hd) {
+#pragma unroll
+                        for (int j = 0; j < C; ++j) acc[r][j] += pk * v[j];
+                    }
+                }
+            }
+        }
+    }
+    // merge the four warps: mrg[warp][row] = (C values per lane..., then max, sum)
+    const int stride = HD + 2;
+#pragma unroll
+    for (int r = 0; r < DEC_ROWS; ++r) {
+        if (r < rows) {
+            float* w = mrg + ((size_t)warp * DEC_ROWS + r) * stride;
+#pragma unroll
+            for (int j = 0; j < C; ++j) w[d0 + j] = acc[r][j];
+            if (lane == 0) {
+                w[HD] = m[r];
+                w[HD + 1] = l[r];
+            }
+        }
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < rows * hd; e += blockDim.x) {
+        const int r = e / hd, d = e - r * hd;
+        float mx = -1e30f;
+        for (int w = 0; w < 4; ++w) mx = fmaxf(mx, mrg[((size_t)w * DEC_ROWS + r) * stride + HD]);
+        float o = 0.f, sum = 0.f;
+        for (int w = 0; w < 4; ++w) {
+            const float* src = mrg + ((size_t)w * DEC_ROWS + r) * stride;
+            const float f = __expf(src[HD] - mx);
+            o += src[d] * f;
+            sum += src[HD + 1] * f;
+        }
+        const int b = r / group, h = kh * group + r % group;
+        const size_t row = (size_t)b * n_head + h;
+        if (n_split == 1) {
+            out[row * hd + d] = sum > 0.f ? o / sum : 0.f;
+        } else {
+            float* pr = part + (row * n_split + split) * (HD + 2);
+            pr[d] = o;
+            if (d == 0) {
+                pr[HD] = mx;
+                pr[HD + 1] = sum;
+            }
+        }
+    }
+}
+
+#define FLASH_DEC(HD, NAME, KV)                                                                                          \
+    extern "C" __global__ void __launch_bounds__(128) NAME(                                                             \
+        const float* q, const KV* kc, const KV* vc, float* out, float* part, int nb, int n_head, int group, int hd,      \
+        int kv_dim, int pos0, const int* pp, int window, float scale, int n_split) {                                    \
+        __shared__ __align__(16) float qs[DEC_ROWS * HD];                                                               \
+        __shared__ float mrg[4 * DEC_ROWS * (HD + 2)];                                                                  \
+        flash_decode_body<HD, KV>(qs, mrg, q, kc, vc, out, part, nb, n_head, group, hd, kv_dim, pp ? *pp : pos0, window, \
+                                  scale, n_split);                                                                      \
+    }
+FLASH_DEC(64, flash_decode_64, float)
+FLASH_DEC(128, flash_decode_128, float)
+FLASH_DEC(256, flash_decode_256, float)
+FLASH_DEC(64, flash_decode_h_64, __half)
+FLASH_DEC(128, flash_decode_h_128, __half)
+FLASH_DEC(256, flash_decode_h_256, __half)

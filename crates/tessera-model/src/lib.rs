@@ -672,9 +672,11 @@ impl<'m> Session<'m> {
         let (q_dim, kv_dim) = (hp.n_head * hd, hp.n_head_kv * hd);
         let mut kc = Vec::new();
         let mut vc = Vec::new();
+        // an f16 cache holds two values per float slot
+        let cache = if gr.kv_half(hd) { (n_ctx * kv_dim).div_ceil(2) } else { n_ctx * kv_dim };
         for _ in 0..m.full_gpu.as_ref().map_or(0, |g| g.layers.len()) {
-            kc.push(gr.alloc(n_ctx * kv_dim)?);
-            vc.push(gr.alloc(n_ctx * kv_dim)?);
+            kc.push(gr.alloc(cache)?);
+            vc.push(gr.alloc(cache)?);
         }
         static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Ok(GpuSession {

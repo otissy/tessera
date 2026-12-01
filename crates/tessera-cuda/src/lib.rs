@@ -321,7 +321,9 @@ impl Cuda {
             let mut ops = Vec::new();
             for k in [
                 "rms_norm", "rope", "attention", "add", "add_bias", "glu", "store_kv", "attention2", "rope_x", "store_kv_x", "attention2_x", "flash_attn_64",
-                "flash_attn_128", "flash_attn_256", "flash_combine", "add_rms_norm", "qkv_post", "moe_route", "moe_combine",
+                "flash_attn_128", "flash_attn_256", "flash_combine", "add_rms_norm", "qkv_post", "moe_route", "moe_combine", "qkv_post_h",
+                "flash_attn_h_64", "flash_attn_h_128", "flash_attn_h_256", "flash_decode_64", "flash_decode_128", "flash_decode_256",
+                "flash_decode_h_64", "flash_decode_h_128", "flash_decode_h_256",
             ] {
                 let mut f = std::ptr::null_mut();
                 let kn = std::ffi::CString::new(k).unwrap();
@@ -590,6 +592,16 @@ impl Cuda {
         self.replayable.store(false, Ordering::Relaxed);
     }
 
+    /// The flash attention variant (largest head size) for heads of `hd` values.
+    fn flash_hd(hd: usize) -> Option<usize> {
+        match hd {
+            1..=64 => Some(64),
+            65..=128 => Some(128),
+            129..=256 => Some(256),
+            _ => None,
+        }
+    }
+
     /// Quantise x to the 8-bit scratch unless it already holds it.
     fn quantize_once(&self, q: CuFunction, x: u64, cols: usize, xq: u64, xd: u64) -> Result<(), String> {
         if *self.q8_src.lock().unwrap_or_else(|e| e.into_inner()) == Some((x, cols)) {
@@ -649,18 +661,31 @@ impl Graph for Cuda {
     }
 
     fn attention(&self, q: DevF, kc: DevF, vc: DevF, out: DevF, scratch: DevF, nb: usize, n_head: usize, group: usize, hd: usize, kv_dim: usize, pos0: usize, window: usize, scale: f32, n_ctx: usize) -> Result<(), String> {
-        // flash attention: K/V tiles through shared memory, online softmax, key splits when there are few blocks
-        let fa = match hd {
-            1..=64 => Some(("flash_attn_64", 32, 64)),
-            65..=128 => Some(("flash_attn_128", 16, 128)),
-            129..=256 => Some(("flash_attn_256", 8, 256)),
-            _ => None,
-        };
-        if let Some((name, rows_per_block, hdm)) = fa.filter(|_| self.flash) {
-            if let (Ok(f), Ok(comb)) = (self.op(name), self.op("flash_combine")) {
+        // flash attention: K/V tiles through shared memory, online softmax, key splits when there are few blocks.
+        // Generation (a few rows per KV head): the decode kernel, its four warps on different keys.
+        let half = self.kv_half(hd);
+        let h = if half { "_h" } else { "" };
+        let fa = Self::flash_hd(hd).map(|hdm| {
+            let decode = nb * group <= 8 && hd % 8 == 0;
+            let rows_per_block = if decode { 8 } else { 4 * 4 * 128 / hdm };
+            (if decode { format!("flash_decode{h}_{hdm}") } else { format!("flash_attn{h}_{hdm}") }, rows_per_block, hdm, decode)
+        });
+        if half && fa.as_ref().map_or(true, |f| self.op(&f.0).is_err()) {
+            return Err(format!("the f16 key/value cache needs flash attention for head size {hd}"));
+        }
+        if let Some((name, rows_per_block, hdm, decode)) = fa.filter(|_| self.flash) {
+            if let (Ok(f), Ok(comb)) = (self.op(&name), self.op("flash_combine")) {
                 let blocks = (n_head / group) * (nb * group).div_ceil(rows_per_block);
                 let target = 4 * self.sms;
-                let n_split = if blocks >= target { 1 } else { target.div_ceil(blocks).max(n_ctx.div_ceil(2048)) };
+                // generation: enough splits to fill the GPU at the longest context (each split's four warps take
+                // 128 keys per step)
+                let n_split = if decode {
+                    target.div_ceil(blocks).max(n_ctx.div_ceil(512))
+                } else if blocks >= target {
+                    1
+                } else {
+                    target.div_ceil(blocks).max(n_ctx.div_ceil(2048))
+                };
                 // the partial results go to `scratch` (at least n_ctx floats per row)
                 let n_split = n_split.min(64).min(n_ctx / (hdm + 2)).max(1);
                 let a = Args::new()
@@ -733,8 +758,21 @@ impl Graph for Cuda {
         }
     }
 
+    fn kv_half(&self, hd: usize) -> bool {
+        let v = |n: &str| self.op(&format!("{n}_{}", Self::flash_hd(hd).unwrap_or(0))).is_ok();
+        self.flash
+            && hd % 8 == 0
+            && Self::flash_hd(hd).is_some()
+            && self.op("qkv_post_h").is_ok()
+            && v("flash_attn_h")
+            && v("flash_decode_h")
+            && std::env::var_os("TESSERA_CUDA_NO_FUSE").is_none()
+            && std::env::var_os("TESSERA_KV_F32").is_none()
+    }
+
     fn qkv_post(&self, p: &QkvPost) -> Result<bool, String> {
-        let Ok(f) = self.op("qkv_post") else { return Ok(false) };
+        let half = self.kv_half(p.hd);
+        let Ok(f) = self.op(if half { "qkv_post_h" } else { "qkv_post" }) else { return Ok(false) };
         if p.hd > 256 || std::env::var_os("TESSERA_CUDA_NO_FUSE").is_some() {
             return Ok(false);
         }

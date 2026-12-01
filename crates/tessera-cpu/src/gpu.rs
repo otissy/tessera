@@ -119,6 +119,11 @@ pub trait Graph {
         self.add(x, y, n * rows)?;
         self.rms_norm(x, w, out, n, rows, eps)
     }
+    /// Whether this backend keeps the key/value cache in f16 for heads of `hd` values (then the cache buffers hold
+    /// half as many floats, and only `qkv_post` and `attention` touch them).
+    fn kv_half(&self, _hd: usize) -> bool {
+        false
+    }
     /// Biases, per-head q/k norms, rope and the KV-cache stores in one step. False: not supported, do them one by one.
     fn qkv_post(&self, _p: &QkvPost) -> Result<bool, String> {
         Ok(false)
