@@ -269,3 +269,105 @@ extern "C" __global__ void store_kv(const float* src, float* cache, int n, int p
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < total) cache[(size_t)pos0 * n + i] = src[i];
 }
+
+// ---- faster kernels for the common formats ----
+// Each lane decodes EPL contiguous weights of a block once (scales read once), keeps them in registers and uses
+// them for up to 8 tokens (prompt processing reads the weights once per 8 tokens). QK/EPL lanes share a block.
+
+struct D8_0 { static const int QK = 32, TS = 34, EPL = 4;
+    __device__ static int decode(const u8* b, int sub, float* v) {
+        int off = 4 * sub; float d = h2f(b, 0);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) v[k] = d * (float)(signed char)b[2 + off + k];
+        return off; } };
+struct D4_0 { static const int QK = 32, TS = 18, EPL = 4;
+    __device__ static int decode(const u8* b, int sub, float* v) {
+        int off = 4 * sub; float d = h2f(b, 0);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int q = sub < 4 ? (b[2 + off + k] & 15) : (b[2 + off - 16 + k] >> 4);
+            v[k] = d * (q - 8);
+        }
+        return off; } };
+struct D4_K { static const int QK = 256, TS = 144, EPL = 8;
+    __device__ static int decode(const u8* b, int sub, float* v) {
+        int off = 8 * sub, g = off >> 6, l0 = off & 63, hi = l0 >= 32, sc, mn;
+        scale_min_k4(2 * g + hi, b + 4, sc, mn);
+        float d = h2f(b, 0) * sc, m = h2f(b, 2) * mn;
+        const u8* q = b + 16 + 32 * g + (l0 & 31);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) v[k] = d * (hi ? (q[k] >> 4) : (q[k] & 15)) - m;
+        return off; } };
+struct D5_K { static const int QK = 256, TS = 176, EPL = 8;
+    __device__ static int decode(const u8* b, int sub, float* v) {
+        int off = 8 * sub, g = off >> 6, l0 = off & 63, hi = l0 >= 32, ll = l0 & 31, sc, mn;
+        scale_min_k4(2 * g + hi, b + 4, sc, mn);
+        float d = h2f(b, 0) * sc, m = h2f(b, 2) * mn;
+        const u8* q = b + 48 + 32 * g + ll;
+        const u8* qh = b + 16 + ll;
+        int bit = hi ? (2 << (2 * g)) : (1 << (2 * g));
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) v[k] = d * ((hi ? (q[k] >> 4) : (q[k] & 15)) + ((qh[k] & bit) ? 16 : 0)) - m;
+        return off; } };
+struct D6_K { static const int QK = 256, TS = 210, EPL = 8;
+    __device__ static int decode(const u8* b, int sub, float* v) {
+        int off = 8 * sub, n = off >> 7, r = off & 127, g = r >> 5, l0 = r & 31;
+        const u8* ql = b + 64 * n + ((g & 1) ? 32 : 0) + l0;
+        const u8* qh = b + 128 + 32 * n + l0;
+        float d = h2f(b, 208) * (float)(signed char)b[192 + 8 * n + (l0 >> 4) + 2 * g];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            int lo = (g & 2) ? (ql[k] >> 4) : (ql[k] & 15);
+            int q = (lo | (((qh[k] >> (2 * g)) & 3) << 4)) - 32;
+            v[k] = d * q;
+        }
+        return off; } };
+
+#define NT 8
+template <class T>
+__device__ void matvec_fast(const u8* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows, int cols, int nb) {
+    const int LPB = T::QK / T::EPL;
+    const int BPI = 32 / LPB;
+    const int warps = blockDim.x >> 5;
+    const int row = blockIdx.x * warps + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int b0 = blockIdx.y * NT;
+    const int nt = min(NT, nb - b0);
+    if (row >= rows) return;
+    const int nblk = cols / T::QK;
+    const u8* r = w + (size_t)row * nblk * T::TS;
+    float s[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) s[t] = 0.f;
+    const int sub = lane % LPB;
+    for (int i = lane / LPB; i < nblk; i += BPI) {
+        float v[T::EPL];
+        const int off = T::decode(r + (size_t)i * T::TS, sub, v);
+        const float* xb = x + (size_t)b0 * cols + (size_t)i * T::QK + off;
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t < nt) {
+                const float* xt = xb + (size_t)t * cols;
+                float a = 0.f;
+                #pragma unroll
+                for (int k = 0; k < T::EPL; ++k) a += v[k] * xt[k];
+                s[t] += a;
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float v = s[t];
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffff, v, o);
+        if (lane == 0 && t < nt) y[(size_t)(b0 + t) * rows + row] = v;
+    }
+}
+
+#define FAST(name, T) \
+    extern "C" __global__ void mvf_##name(const u8* w, const float* x, float* y, int rows, int cols, int nb) { matvec_fast<T>(w, x, y, rows, cols, nb); }
+
+FAST(q8_0, D8_0)
+FAST(q4_0, D4_0)
+FAST(q4_k, D4_K)
+FAST(q5_k, D5_K)
+FAST(q6_k, D6_K)

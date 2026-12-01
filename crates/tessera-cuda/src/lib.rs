@@ -109,6 +109,8 @@ pub struct Cuda {
     api: Api,
     ctx: CuContext,
     funcs: Vec<(GgmlType, CuFunction)>,
+    /// faster kernels (decode once, up to 8 tokens per weight pass) for the common formats
+    fast: Vec<(GgmlType, CuFunction)>,
     ops: Vec<(&'static str, CuFunction)>,
     name: String,
     total: usize,
@@ -179,6 +181,14 @@ impl Cuda {
                 check(&api, (api.cuModuleGetFunction)(&mut f, module, kn.as_ptr()), k)?;
                 funcs.push((*ty, f));
             }
+            let mut fast = Vec::new();
+            for (ty, k) in [(GgmlType::Q8_0, "mvf_q8_0"), (GgmlType::Q4_0, "mvf_q4_0"), (GgmlType::Q4K, "mvf_q4_k"), (GgmlType::Q5K, "mvf_q5_k"), (GgmlType::Q6K, "mvf_q6_k")] {
+                let mut f = std::ptr::null_mut();
+                let kn = std::ffi::CString::new(k).unwrap();
+                if std::env::var_os("TESSERA_CUDA_SIMPLE").is_none() && (api.cuModuleGetFunction)(&mut f, module, kn.as_ptr()) == 0 {
+                    fast.push((ty, f));
+                }
+            }
             // whole-layer kernels: optional, older PTX may not have them
             let mut ops = Vec::new();
             for k in ["rms_norm", "rope", "attention", "add", "add_bias", "glu", "store_kv"] {
@@ -192,6 +202,7 @@ impl Cuda {
                 api,
                 ctx,
                 funcs,
+                fast,
                 ops,
                 name,
                 total,
@@ -262,6 +273,19 @@ impl Cuda {
         )
     }
 
+    /// y = W x for nb activations already on the GPU (queued, no wait)
+    #[allow(clippy::too_many_arguments)]
+    fn launch_matmul(&self, w: DevMat, ty: GgmlType, rows: usize, cols: usize, x: u64, y: u64, nb: usize) -> Result<(), String> {
+        const WARPS: u32 = 4;
+        let gx = (rows as u32).div_ceil(WARPS);
+        if let Some(f) = self.fast.iter().find(|(t, _)| *t == ty).map(|(_, f)| *f) {
+            let a = Args::new().p(self.base(w)).p(x).p(y).i(rows as i32).i(cols as i32).i(nb as i32);
+            return self.launch(f, (gx, (nb as u32).div_ceil(8)), 32 * WARPS, a);
+        }
+        let f = self.funcs.iter().find(|(t, _)| *t == ty).map(|(_, f)| *f).ok_or_else(|| format!("no CUDA kernel for {ty}"))?;
+        self.launch(f, (gx, nb as u32), 32 * WARPS, Args::new().p(self.base(w)).p(x).p(y).i(rows as i32).i(cols as i32))
+    }
+
     fn base(&self, w: DevMat) -> u64 {
         self.bufs.lock().unwrap_or_else(|e| e.into_inner())[w.buf].0 + w.offset as u64
     }
@@ -282,9 +306,7 @@ impl Graph for Cuda {
     }
 
     fn matmul(&self, w: DevMat, ty: GgmlType, rows: usize, cols: usize, x: DevF, y: DevF, nb: usize) -> Result<(), String> {
-        let f = self.funcs.iter().find(|(t, _)| *t == ty).map(|(_, f)| *f).ok_or_else(|| format!("no CUDA kernel for {ty}"))?;
-        const WARPS: u32 = 4;
-        self.launch(f, ((rows as u32).div_ceil(WARPS), nb as u32), 32 * WARPS, Args::new().p(self.base(w)).p(x).p(y).i(rows as i32).i(cols as i32))
+        self.launch_matmul(w, ty, rows, cols, x, y, nb)
     }
 
     fn rms_norm(&self, x: DevF, w: DevF, out: DevF, n: usize, rows: usize, eps: f32) -> Result<(), String> {
@@ -362,11 +384,12 @@ impl Backend for Cuda {
     }
 
     fn matmul(&self, w: DevMat, ty: GgmlType, rows: usize, cols: usize, x: &[f32], nb: usize, out: &mut [f32]) -> Result<(), String> {
-        let f = self.funcs.iter().find(|(t, _)| *t == ty).map(|(_, f)| *f).ok_or_else(|| format!("no CUDA kernel for {ty}"))?;
+        if !self.supports(ty) {
+            return Err(format!("no CUDA kernel for {ty}"));
+        }
         assert_eq!(x.len(), nb * cols);
         assert_eq!(out.len(), nb * rows);
         self.current()?;
-        let base = self.bufs.lock().unwrap_or_else(|e| e.into_inner())[w.buf].0 + w.offset as u64;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let (xb, yb) = (x.len() * 4, out.len() * 4);
         if s.x_cap < xb {
@@ -384,20 +407,7 @@ impl Backend for Cuda {
             s.y_cap = yb;
         }
         self.check(unsafe { (self.api.cuMemcpyHtoD_v2)(s.x, x.as_ptr() as *const c_void, xb) }, "copying activations")?;
-        let (mut wp, mut xp, mut yp, mut r, mut c) = (base, s.x, s.y, rows as i32, cols as i32);
-        let mut params: [*mut c_void; 5] = [
-            &mut wp as *mut _ as *mut c_void,
-            &mut xp as *mut _ as *mut c_void,
-            &mut yp as *mut _ as *mut c_void,
-            &mut r as *mut _ as *mut c_void,
-            &mut c as *mut _ as *mut c_void,
-        ];
-        const WARPS: u32 = 4;
-        let grid_x = (rows as u32).div_ceil(WARPS);
-        self.check(
-            unsafe { (self.api.cuLaunchKernel)(f, grid_x, nb as u32, 1, 32 * WARPS, 1, 1, 0, std::ptr::null_mut(), params.as_mut_ptr(), std::ptr::null_mut()) },
-            "launching a kernel",
-        )?;
+        self.launch_matmul(w, ty, rows, cols, s.x, s.y, nb)?;
         self.check(unsafe { (self.api.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, s.y, yb) }, "copying results back")?;
         Ok(())
     }
