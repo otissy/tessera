@@ -747,6 +747,7 @@ impl<'m> Session<'m> {
         let gm = m.full_gpu.as_ref().ok_or("no GPU layers")?;
         let s = self.gpu.as_ref().unwrap();
         let (ne, pos0) = (hp.n_embd, self.pos);
+        let mut clock = profile::Clock::new(profile::on());
         let mut x = vec![0f32; nb * ne];
         for (b, &t) in tokens.iter().enumerate() {
             m.qm(m.embd).row_f32(t as usize, &mut x[b * ne..(b + 1) * ne]);
@@ -754,8 +755,10 @@ impl<'m> Session<'m> {
         if let Some(sc) = m.emb_scale {
             x.iter_mut().for_each(|v| *v *= sc);
         }
+        clock.lap("gpu: embeddings");
         gr.write(s.x, &x)?;
         gr.set_pos(pos0)?;
+        clock.lap("gpu: copy in");
         let partial = gm.layers.len() < m.layers.len() || !m.gpu_output;
         // record everything from here and run it with one launch (CUDA Graphs); the next pass of the same shape
         // replays the recording (positions are read from GPU memory). The first pass of a session runs directly so
@@ -770,6 +773,9 @@ impl<'m> Session<'m> {
             if record {
                 gr.end(key)?;
             }
+            clock.lap("gpu: record + launch");
+        } else {
+            clock.lap("gpu: replay");
         }
         if partial {
             // the rest runs on the CPU: one copy of the activations
@@ -778,6 +784,7 @@ impl<'m> Session<'m> {
             return self.batch_pass(tokens, gm.layers.len(), Some(xh));
         }
         gr.read(s.logits, &mut self.logits)?;
+        clock.lap("gpu: wait + logits");
         self.pos += nb;
         Ok(())
     }

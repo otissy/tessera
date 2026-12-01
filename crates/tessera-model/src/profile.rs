@@ -67,3 +67,11 @@ pub fn report() -> String {
     }
     s
 }
+
+/// Clear the collected times (and return what was there).
+pub fn report_reset() -> String {
+    let r = report();
+    TOTALS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    CALLS.store(0, Ordering::Relaxed);
+    r
+}

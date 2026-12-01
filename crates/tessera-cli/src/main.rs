@@ -120,6 +120,13 @@ fn bench(args: &[String]) -> Result<(), String> {
     let start = model.tokenizer.bos.unwrap_or(1) as usize;
     let nv = model.hp.n_vocab;
     let prompt: Vec<u32> = (0..pp).map(|i| ((start + i * 7) % nv) as u32).collect();
+    // warm-up (like llama-bench): first-use costs (GPU scratch, code paths) stay out of the numbers
+    sess.forward_batch(&prompt[..pp.min(16)])?;
+    sess.forward(1)?;
+    sess.forward(1)?;
+    sess.reset();
+    let _ = sess.gpu_report();
+    let _ = tessera_model::profile::report_reset();
     let t = Instant::now();
     sess.forward_batch(&prompt)?;
     let pp_s = t.elapsed().as_secs_f64();
