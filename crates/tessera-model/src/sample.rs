@@ -44,14 +44,15 @@ impl Sampler {
             sum += x.1;
         }
         let mut cum = 0.0;
-        let mut keep = c.len();
+        let mut keep = None;
         for (i, x) in c.iter_mut().enumerate() {
             x.1 /= sum;
             cum += x.1;
-            if cum >= self.top_p && keep == c.len() {
-                keep = i + 1;
+            if cum >= self.top_p && keep.is_none() {
+                keep = Some(i + 1);
             }
         }
+        let keep = keep.unwrap_or(c.len());
         c.truncate(keep);
         let total: f32 = c.iter().map(|x| x.1).sum();
         let mut r = self.next_f32() * total;
