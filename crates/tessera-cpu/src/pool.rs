@@ -29,6 +29,17 @@ pub struct Pool {
 
 const SPINS: u32 = 20_000;
 
+/// Spin a little, then start yielding the CPU.
+#[inline]
+fn backoff(w: &mut u32) {
+    *w += 1;
+    if *w < 64 {
+        std::hint::spin_loop();
+    } else {
+        std::thread::yield_now();
+    }
+}
+
 fn work(job: &Job) {
     loop {
         let i = job.next.fetch_add(1, SeqCst);
@@ -86,13 +97,15 @@ impl Pool {
             sh.cv.notify_all();
         }
         work(&job);
+        let mut w = 0u32;
         while job.done.load(SeqCst) < n {
-            std::hint::spin_loop();
+            backoff(&mut w);
         }
         // no worker may still be looking at `job` when it goes out of scope
         sh.job.store(std::ptr::null_mut(), SeqCst);
+        let mut w = 0u32;
         while sh.inside.load(SeqCst) != 0 {
-            std::hint::spin_loop();
+            backoff(&mut w);
         }
     }
 }
@@ -112,7 +125,13 @@ fn worker(sh: &Shared) {
             }
             spins += 1;
             if spins < SPINS {
-                std::hint::spin_loop();
+                // let other threads run now and then: with more threads than cores, pure spinning starves the
+                // thread that has the work (seen on 2-CPU CI runners)
+                if spins % 64 == 0 {
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
             } else {
                 let mut guard = sh.lock.lock().unwrap_or_else(|e| e.into_inner());
                 while sh.generation.load(SeqCst) == seen && !sh.stop.load(SeqCst) {
