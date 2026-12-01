@@ -15,16 +15,48 @@ fn load(w: &Writer) -> Tokenizer {
 #[test]
 fn llama3_and_qwen_split() {
     let t = "Hello world's 12345 !!\n\n  x";
-    assert_eq!(pretok::split(Pre::Llama3, t), ["Hello", " world", "'s", " ", "123", "45", " !!\n\n", " ", " x"]);
-    assert_eq!(pretok::split(Pre::Qwen2, t), ["Hello", " world", "'s", " ", "1", "2", "3", "4", "5", " !!\n\n", " ", " x"]);
-    assert_eq!(pretok::split(Pre::Llama3, "I'LL go.\nOk  "), ["I", "'LL", " go", ".\n", "Ok", "  "]);
-    assert_eq!(pretok::split(Pre::Llama3, "a \n b"), ["a", " \n", " b"]);
-    assert_eq!(pretok::split(Pre::Llama3, "élan,naïve"), ["élan", ",naïve"]);
+    assert_eq!(pretok::split(Pre::LLAMA3, t), ["Hello", " world", "'s", " ", "123", "45", " !!\n\n", " ", " x"]);
+    assert_eq!(pretok::split(Pre::QWEN2, t), ["Hello", " world", "'s", " ", "1", "2", "3", "4", "5", " !!\n\n", " ", " x"]);
+    assert_eq!(pretok::split(Pre::LLAMA3, "I'LL go.\nOk  "), ["I", "'LL", " go", ".\n", "Ok", "  "]);
+    assert_eq!(pretok::split(Pre::LLAMA3, "a \n b"), ["a", " \n", " b"]);
+    assert_eq!(pretok::split(Pre::LLAMA3, "élan,naïve"), ["élan", ",naïve"]);
+}
+
+/// Every family against splits made by the real regexes (tools/pretok_fixture.py).
+#[test]
+fn pretok_matches_regexes() {
+    let hex = |s: &str| -> String {
+        let b: Vec<u8> = (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect();
+        String::from_utf8(b).unwrap()
+    };
+    let mut bad = Vec::new();
+    let mut n = 0;
+    for line in include_str!("pretok_fixture.txt").lines() {
+        let (name, pieces) = line.split_once('\t').unwrap();
+        let want: Vec<String> = pieces.split(',').map(hex).collect();
+        let text: String = want.concat();
+        let pre = Pre::from_name(name).unwrap_or_else(|| panic!("no rules for {name}"));
+        let got = pretok::split(pre, &text);
+        n += 1;
+        if got != want {
+            bad.push(format!("{name} {text:?}\n  want {want:?}\n  got  {got:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{} of {n} splits differ:\n{}", bad.len(), bad.join("\n"));
+}
+
+#[test]
+fn every_llama_cpp_name_maps() {
+    for name in ["dbrx", "gpt-4o", "llama4", "tekken", "pixtral", "deepseek-v3", "kimi-k2", "glm4", "qwen35", "starcoder", "default"] {
+        assert!(Pre::from_name(name).is_some(), "{name}");
+    }
+    assert_eq!(Pre::from_name("dbrx").unwrap().passes, Pre::LLAMA3.passes);
+    assert!(!Pre::from_name("dbrx").unwrap().ignore_merges);
 }
 
 #[test]
 fn gpt2_split() {
-    assert_eq!(pretok::split(Pre::Gpt2, "Hello world's 123  x!?"), ["Hello", " world", "'s", " 123", " ", " x", "!?"]);
+    assert_eq!(pretok::split(Pre::GPT2, "Hello world's 123  x!?"), ["Hello", " world", "'s", " 123", " ", " x", "!?"]);
 }
 
 #[test]

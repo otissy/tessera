@@ -1,10 +1,12 @@
 //! Tokenizers stored in GGUF files, written to give the same ids as llama.cpp:
 //! - "llama": SentencePiece (scores, `▁` for spaces, byte fallback `<0xNN>`), e.g. Llama 2, Mistral 7B v0.1, TinyLlama.
-//! - "gpt2": byte-level BPE with merges and a pre-tokenizer per family (Llama 3, Qwen 2/3, GPT-2 default).
+//! - "gpt2": byte-level BPE with merges and a pre-tokenizer per family (every name llama.cpp knows: cl100k, o200k,
+//!   GPT-2, DeepSeek V3, Kimi, tekken, ...).
 //!
 //! Special tokens (control / user-defined) inside the text are found first, like llama.cpp does.
 
 mod pretok;
+mod ucd;
 
 use std::collections::HashMap;
 use tessera_gguf::{Gguf, Value};
@@ -104,7 +106,7 @@ impl Tokenizer {
                 let pre_name = g.get_str("tokenizer.ggml.pre").unwrap_or("default");
                 let pre = Pre::from_name(pre_name).unwrap_or_else(|| {
                     warning = Some(format!("pre-tokenizer \"{pre_name}\" is not known yet; using the GPT-2 default (ids may differ from llama.cpp)"));
-                    Pre::Gpt2
+                    Pre::GPT2
                 });
                 Kind::Bpe(pre)
             }
