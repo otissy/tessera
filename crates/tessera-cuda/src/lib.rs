@@ -278,7 +278,9 @@ impl Cuda {
     fn launch_matmul(&self, w: DevMat, ty: GgmlType, rows: usize, cols: usize, x: u64, y: u64, nb: usize) -> Result<(), String> {
         const WARPS: u32 = 4;
         let gx = (rows as u32).div_ceil(WARPS);
-        if let Some(f) = self.fast.iter().find(|(t, _)| *t == ty).map(|(_, f)| *f) {
+        // one token: the lane-interleaved kernel reads memory in step (faster); batches: decode once, 8 tokens a pass
+        let fast = if nb >= 4 { self.fast.iter().find(|(t, _)| *t == ty).map(|(_, f)| *f) } else { None };
+        if let Some(f) = fast {
             let a = Args::new().p(self.base(w)).p(x).p(y).i(rows as i32).i(cols as i32).i(nb as i32);
             return self.launch(f, (gx, (nb as u32).div_ceil(8)), 32 * WARPS, a);
         }
