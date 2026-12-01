@@ -1056,9 +1056,7 @@ impl<'m> Session<'m> {
                 });
             }
             clock.lap("attention");
-            for (b, a) in acts.iter_mut().enumerate() {
-                a.set(&att[b * q_dim..(b + 1) * q_dim]);
-            }
+            set_acts(&att, None, 0.0, q_dim, &mut acts);
             clock.lap("other");
             m.mm(layer.wo, &acts.iter().collect::<Vec<_>>(), &mut o)?;
             clock.lap("matmul o");

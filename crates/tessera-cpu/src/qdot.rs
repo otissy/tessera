@@ -30,9 +30,17 @@ pub struct Act {
     pub q256: Vec<Q8b256>,
 }
 
+/// Round to the nearest integer, ties to even, as ggml's quantisers do; no libm call (f32::round is one on
+/// baseline x86-64, and it was a quarter of CPU decoding time). |v| < 2^22.
+#[inline]
+fn nearest(v: f32) -> i32 {
+    let f = v + 12582912.0;
+    (f.to_bits() & 0x007f_ffff) as i32 - 0x0040_0000
+}
+
 #[inline]
 fn round_i8(v: f32) -> i8 {
-    v.round().clamp(-127.0, 127.0) as i8
+    nearest(v).clamp(-127, 127) as i8
 }
 
 impl Act {
@@ -75,7 +83,7 @@ impl Act {
                 if max != 0.0 {
                     let iscale = -128.0 / max;
                     for (q, v) in b.qs.iter_mut().zip(c) {
-                        *q = (iscale * v).round().min(127.0) as i8;
+                        *q = nearest(iscale * v).min(127) as i8;
                     }
                     b.d = 1.0 / iscale;
                     for (s, g) in b.bsums.iter_mut().zip(b.qs.chunks_exact(16)) {
