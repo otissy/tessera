@@ -276,14 +276,17 @@ __device__ __forceinline__ void flash_tc_body(const float* q, const __half* kc, 
             if (live && c0 + c < nk && t <= pos && t >= lo) mx = fmaxf(mx, sw[row * LS + c0 + c]);
         }
         mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
+        // every lane takes part in the shuffles (rows differ in whether they see any key of this tile)
+        const float mn = fmaxf(m, mx);
+        float s = 0.f;
         if (mx > -1e29f) {
-            const float mn = fmaxf(m, mx);
-            float s = 0.f;
             for (int c = 0; c < 16; ++c) {
                 const int t = t0 + c0 + c;
                 if (live && c0 + c < nk && t <= pos && t >= lo) s += __expf(sw[row * LS + c0 + c] - mn);
             }
-            s += __shfl_xor_sync(0xffffffff, s, 1);
+        }
+        s += __shfl_xor_sync(0xffffffff, s, 1);
+        if (mx > -1e29f) {
             l = l * __expf(m - mn) + s;
             m = mn;
         }
