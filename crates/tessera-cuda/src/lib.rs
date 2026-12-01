@@ -3,6 +3,7 @@
 //! compiles for the GPU it finds.
 
 use std::ffi::{c_char, c_void, CStr};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
 use tessera_cpu::gpu::{Backend, DevF, DevMat, Graph};
 use tessera_gguf::GgmlType;
@@ -119,6 +120,10 @@ struct Scratch {
 /// The recorded forward pass (CUDA Graph) replayed every token.
 struct Replay {
     exec: *mut c_void,
+    /// what the recording was made for (None: it used values that change, so it can't be replayed)
+    key: Option<u64>,
+    /// `Cuda::moved` when it was made
+    moved: u64,
 }
 
 pub struct Cuda {
@@ -128,6 +133,13 @@ pub struct Cuda {
     stream: *mut c_void,
     replay: Mutex<Replay>,
     graphs: bool,
+    /// device int with the current position (read by the _p kernels), the value last written (-1: none)
+    pos_dev: CuDevPtr,
+    pos_now: AtomicI64,
+    /// false once the current recording used an immediate position
+    replayable: AtomicBool,
+    /// bumped whenever a scratch buffer is reallocated (recordings that use the old one are stale)
+    moved: AtomicU64,
     funcs: Vec<(GgmlType, CuFunction)>,
     /// faster kernels (decode once, up to 8 tokens per weight pass) for the common formats
     fast: Vec<(GgmlType, CuFunction)>,
@@ -257,24 +269,36 @@ impl Cuda {
             }
             // whole-layer kernels: optional, older PTX may not have them
             let mut ops = Vec::new();
-            for k in ["rms_norm", "rope", "attention", "add", "add_bias", "glu", "store_kv", "attention2"] {
+            for k in ["rms_norm", "rope", "attention", "add", "add_bias", "glu", "store_kv", "attention2", "rope_x", "store_kv_x", "attention2_x"] {
                 let mut f = std::ptr::null_mut();
                 let kn = std::ffi::CString::new(k).unwrap();
                 if (api.cuModuleGetFunction)(&mut f, module, kn.as_ptr()) == 0 {
                     ops.push((k, f));
                 }
             }
+            let mut pos_dev = 0;
+            check(&api, (api.cuMemAlloc_v2)(&mut pos_dev, 256), "cuMemAlloc")?;
+            // the 8-bit activation scratch, big enough for any model up front (growing it means a sync, which a
+            // recording can't contain)
+            const Q8_CAP: usize = 1 << 17;
+            let (mut q8x, mut q8d) = (0, 0);
+            check(&api, (api.cuMemAlloc_v2)(&mut q8x, Q8_CAP), "cuMemAlloc")?;
+            check(&api, (api.cuMemAlloc_v2)(&mut q8d, Q8_CAP / 32 * 4), "cuMemAlloc")?;
             Ok(Cuda {
                 api,
                 ctx,
                 stream,
-                replay: Mutex::new(Replay { exec: std::ptr::null_mut() }),
+                replay: Mutex::new(Replay { exec: std::ptr::null_mut(), key: None, moved: 0 }),
                 graphs: std::env::var_os("TESSERA_CUDA_NO_GRAPHS").is_none(),
+                pos_dev,
+                pos_now: AtomicI64::new(-1),
+                replayable: AtomicBool::new(false),
+                moved: AtomicU64::new(0),
                 funcs,
                 fast,
                 dp4a,
                 quantize,
-                q8: Mutex::new((0, 0, 0)),
+                q8: Mutex::new((q8x, q8d, Q8_CAP)),
                 deq,
                 to_f16,
                 gemm,
@@ -363,10 +387,12 @@ impl Cuda {
                 if sc.1 < rows * cols {
                     sc.1 = rows * cols;
                     sc.0 = self.alloc(sc.1 * 2)?;
+                    self.moved.fetch_add(1, Ordering::Relaxed);
                 }
                 if sc.3 < nbp * cols {
                     sc.3 = nbp * cols;
                     sc.2 = self.alloc(sc.3 * 2)?;
+                    self.moved.fetch_add(1, Ordering::Relaxed);
                 }
                 let (wf, xf) = (sc.0, sc.2);
                 drop(sc);
@@ -392,6 +418,7 @@ impl Cuda {
                     }
                     let cap = cols.next_power_of_two().max(4096);
                     *sc = (self.alloc(cap)?, self.alloc(cap / 32 * 4)?, cap);
+                    self.moved.fetch_add(1, Ordering::Relaxed);
                 }
                 let (xq, xd) = (sc.0, sc.1);
                 self.launch(q, ((cols as u32 / 32).div_ceil(WARPS), 1), 32 * WARPS, Args::new().p(x).p(xq).p(xd).i(cols as i32))?;
@@ -406,6 +433,22 @@ impl Cuda {
         }
         let f = self.funcs.iter().find(|(t, _)| *t == ty).map(|(_, f)| *f).ok_or_else(|| format!("no CUDA kernel for {ty}"))?;
         self.launch(f, (gx, nb as u32), 32 * WARPS, Args::new().p(self.base(w)).p(x).p(y).i(rows as i32).i(cols as i32))
+    }
+
+    /// For the _x kernels: the device position when it holds `pos0`, else 0 (the kernel then uses pos0, and the
+    /// recording can't be replayed).
+    fn pos_ptr(&self, pos0: usize) -> u64 {
+        if self.pos_now.load(Ordering::Relaxed) == pos0 as i64 {
+            self.pos_dev
+        } else {
+            self.replayable.store(false, Ordering::Relaxed);
+            0
+        }
+    }
+
+    /// An older kernel with the position as a value: the recording can't be replayed.
+    fn fixed_pos(&self) {
+        self.replayable.store(false, Ordering::Relaxed);
     }
 
     fn sync(&self) -> Result<(), String> {
@@ -440,28 +483,30 @@ impl Graph for Cuda {
         self.launch(self.op("rms_norm")?, (rows as u32, 1), 256, Args::new().p(x).p(w).p(out).i(n as i32).f(eps))
     }
 
-    fn rope(&self, x: DevF, nb: usize, heads: usize, hd: usize, n_dims: usize, pos0: usize, pscale: f32, base: f32, ff: Option<DevF>, neox: bool) -> Result<(), String> {
-        let a = Args::new().p(x).i(heads as i32).i(hd as i32).i(n_dims as i32).i(pos0 as i32).f(pscale).f(base).p(ff.unwrap_or(0)).i(neox as i32);
-        self.launch(self.op("rope")?, (heads as u32, nb as u32), (n_dims as u32 / 2).max(1), a)
+    fn rope(&self, x: DevF, nb: usize, heads: usize, hd: usize, n_dims: usize, pos0: usize, pscale: f32, base: f32, ff: Option<DevF>, neox: bool, mscale: f32) -> Result<(), String> {
+        let (grid, block) = ((heads as u32, nb as u32), (n_dims as u32 / 2).max(1));
+        let a = Args::new().p(x).i(heads as i32).i(hd as i32).i(n_dims as i32).i(pos0 as i32);
+        if let Ok(f) = self.op("rope_x") {
+            let a = a.p(self.pos_ptr(pos0)).f(pscale).f(base).p(ff.unwrap_or(0)).i(neox as i32).f(mscale);
+            return self.launch(f, grid, block, a);
+        }
+        if mscale != 1.0 {
+            return Err("this CUDA build's rope kernel has no scale (needs rope_x)".into());
+        }
+        self.fixed_pos();
+        self.launch(self.op("rope")?, grid, block, a.f(pscale).f(base).p(ff.unwrap_or(0)).i(neox as i32))
     }
 
     fn attention(&self, q: DevF, kc: DevF, vc: DevF, out: DevF, scratch: DevF, nb: usize, n_head: usize, group: usize, hd: usize, kv_dim: usize, pos0: usize, window: usize, scale: f32, n_ctx: usize) -> Result<(), String> {
-        let a = Args::new()
-            .p(q)
-            .p(kc)
-            .p(vc)
-            .p(out)
-            .p(scratch)
-            .i(n_head as i32)
-            .i(group as i32)
-            .i(hd as i32)
-            .i(kv_dim as i32)
-            .i(pos0 as i32)
-            .i(window as i32)
-            .f(scale)
-            .i(n_ctx as i32);
-        let f = self.op("attention2").or_else(|_| self.op("attention"))?;
-        self.launch(f, (n_head as u32, nb as u32), 128, a)
+        let a = Args::new().p(q).p(kc).p(vc).p(out).p(scratch).i(n_head as i32).i(group as i32).i(hd as i32).i(kv_dim as i32).i(pos0 as i32);
+        let (f, a) = match self.op("attention2_x") {
+            Ok(f) => (f, a.p(self.pos_ptr(pos0))),
+            Err(_) => {
+                self.fixed_pos();
+                (self.op("attention2").or_else(|_| self.op("attention"))?, a)
+            }
+        };
+        self.launch(f, (n_head as u32, nb as u32), 128, a.i(window as i32).f(scale).i(n_ctx as i32))
     }
 
     fn add(&self, x: DevF, y: DevF, n: usize) -> Result<(), String> {
@@ -477,15 +522,45 @@ impl Graph for Cuda {
     }
 
     fn store_kv(&self, src: DevF, cache: DevF, n: usize, pos0: usize, total: usize) -> Result<(), String> {
-        self.launch(self.op("store_kv")?, ((total as u32).div_ceil(256), 1), 256, Args::new().p(src).p(cache).i(n as i32).i(pos0 as i32).i(total as i32))
+        let a = Args::new().p(src).p(cache).i(n as i32).i(pos0 as i32);
+        let (f, a) = match self.op("store_kv_x") {
+            Ok(f) => (f, a.p(self.pos_ptr(pos0))),
+            Err(_) => {
+                self.fixed_pos();
+                (self.op("store_kv")?, a)
+            }
+        };
+        self.launch(f, ((total as u32).div_ceil(256), 1), 256, a.i(total as i32))
+    }
+
+    fn set_pos(&self, pos: usize) -> Result<(), String> {
+        let v = pos as i32;
+        // the stream is idle here (the last pass ended with a read)
+        self.check(unsafe { (self.api.cuMemcpyHtoD_v2)(self.pos_dev, &v as *const i32 as *const c_void, 4) }, "copying to the GPU")?;
+        self.pos_now.store(pos as i64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn replay(&self, key: u64) -> Result<bool, String> {
+        if !self.graphs {
+            return Ok(false);
+        }
+        let r = self.replay.lock().unwrap_or_else(|e| e.into_inner());
+        if r.exec.is_null() || r.key != Some(key) || r.moved != self.moved.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        self.current()?;
+        self.check(unsafe { (self.api.cuGraphLaunch)(r.exec, self.stream) }, "cuGraphLaunch")?;
+        Ok(true)
     }
 
     fn begin(&self) -> Result<(), String> {
+        self.replayable.store(true, Ordering::Relaxed);
         self.begin_capture()
     }
 
-    fn end(&self) -> Result<(), String> {
-        self.end_capture()
+    fn end(&self, key: u64) -> Result<(), String> {
+        self.end_capture(key)
     }
 }
 
@@ -499,7 +574,7 @@ impl Cuda {
         self.check(unsafe { (self.api.cuStreamBeginCapture_v2)(self.stream, 2) }, "cuStreamBeginCapture")
     }
 
-    fn end_capture(&self) -> Result<(), String> {
+    fn end_capture(&self, key: u64) -> Result<(), String> {
         if !self.graphs {
             return Ok(());
         }
@@ -523,6 +598,8 @@ impl Cuda {
                 }
                 r.exec = exec;
             }
+            r.key = self.replayable.load(Ordering::Relaxed).then_some(key);
+            r.moved = self.moved.load(Ordering::Relaxed);
             (self.api.cuGraphDestroy)(graph);
             self.check((self.api.cuGraphLaunch)(r.exec, self.stream), "cuGraphLaunch")
         }

@@ -179,7 +179,7 @@ extern "C" __global__ void rms_norm(const float* x, const float* w, float* out, 
 
 // rotary embedding of `heads` heads of `hd` values per token; token b sits at position pos0 + b
 // (positions multiplied by pscale); first n_dims values rotated; freq factors optional
-extern "C" __global__ void rope(float* x, int heads, int hd, int n_dims, int pos0, float pscale, float base, const float* ff, int neox) {
+__device__ __forceinline__ void rope_at(float* x, int heads, int hd, int n_dims, int pos0, float pscale, float base, const float* ff, int neox, float mscale) {
     int b = blockIdx.y, h = blockIdx.x, i = threadIdx.x;  // i: pair index
     if (i >= n_dims / 2) return;
     float* v = x + ((size_t)b * heads + h) * hd;
@@ -187,10 +187,24 @@ extern "C" __global__ void rope(float* x, int heads, int hd, int n_dims, int pos
     if (ff) theta /= ff[i];
     float s, c;
     sincosf(theta, &s, &c);
+    s *= mscale;
+    c *= mscale;
     int a = neox ? i : 2 * i, bb = neox ? i + n_dims / 2 : 2 * i + 1;
     float x0 = v[a], x1 = v[bb];
     v[a] = x0 * c - x1 * s;
     v[bb] = x0 * s + x1 * c;
+}
+
+extern "C" __global__ void rope(float* x, int heads, int hd, int n_dims, int pos0, float pscale, float base, const float* ff, int neox) {
+    rope_at(x, heads, hd, n_dims, pos0, pscale, base, ff, neox, 1.f);
+}
+
+// The _x kernels read the position from GPU memory when pp is set (so a recorded forward pass, a CUDA Graph, can
+// be replayed for the next token without recording it again), else use pos0. rope_x also scales the rotated
+// values by mscale (Phi-3/4 LongRoPE attention factor).
+extern "C" __global__ void rope_x(float* x, int heads, int hd, int n_dims, int pos0, const int* pp, float pscale, float base,
+                                  const float* ff, int neox, float mscale) {
+    rope_at(x, heads, hd, n_dims, pp ? *pp : pos0, pscale, base, ff, neox, mscale);
 }
 
 // attention for token b (position pos0 + b), head h: softmax(q.k * scale) over the visible keys, then the
@@ -268,6 +282,12 @@ extern "C" __global__ void glu(float* g, const float* u, int n, int gelu) {
 extern "C" __global__ void store_kv(const float* src, float* cache, int n, int pos0, int total) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < total) cache[(size_t)pos0 * n + i] = src[i];
+}
+
+extern "C" __global__ void store_kv_x(const float* src, float* cache, int n, int pos0, const int* pp, int total) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int pos = pp ? *pp : pos0;
+    if (i < total) cache[(size_t)pos * n + i] = src[i];
 }
 
 // ---- faster kernels for the common formats ----
@@ -490,8 +510,8 @@ extern "C" __global__ void mvq_q6_k(const u8* w, const signed char* xq, const fl
 // attention, faster layout: 4 warps per (head, token); each warp scores keys t = warp, warp+4, ... with its 32 lanes
 // splitting the head's dimensions (reads of a key row line up), softmax over the block, then threads take output
 // dimensions and walk the values in order (reads line up again).
-extern "C" __global__ void attention2(const float* q, const float* kc, const float* vc, float* out, float* scratch,
-                                      int n_head, int group, int hd, int kv_dim, int pos0, int window, float scale, int n_ctx) {
+__device__ __forceinline__ void attention2_at(const float* q, const float* kc, const float* vc, float* out, float* scratch,
+                                              int n_head, int group, int hd, int kv_dim, int pos0, int window, float scale, int n_ctx) {
     int h = blockIdx.x, b = blockIdx.y, kh = h / group;
     int pos = pos0 + b;
     int first = window > 0 ? max(0, pos + 1 - window) : 0;
@@ -546,4 +566,14 @@ extern "C" __global__ void attention2(const float* q, const float* kc, const flo
         for (int t = 0; t < n; ++t) acc += sc[t] * v[(size_t)t * kv_dim];
         o[d] = acc * inv;
     }
+}
+
+extern "C" __global__ void attention2(const float* q, const float* kc, const float* vc, float* out, float* scratch,
+                                      int n_head, int group, int hd, int kv_dim, int pos0, int window, float scale, int n_ctx) {
+    attention2_at(q, kc, vc, out, scratch, n_head, group, hd, kv_dim, pos0, window, scale, n_ctx);
+}
+
+extern "C" __global__ void attention2_x(const float* q, const float* kc, const float* vc, float* out, float* scratch,
+                                        int n_head, int group, int hd, int kv_dim, int pos0, const int* pp, int window, float scale, int n_ctx) {
+    attention2_at(q, kc, vc, out, scratch, n_head, group, hd, kv_dim, pp ? *pp : pos0, window, scale, n_ctx);
 }

@@ -710,8 +710,8 @@ impl Graph for Vulkan {
         self.dispatch(self.op(1)?, &Pc::new().a(x).a(w).a(out).i(n as i32).f(eps), (rows as u32, 1, 1))
     }
 
-    fn rope(&self, x: DevF, nb: usize, heads: usize, hd: usize, n_dims: usize, pos0: usize, pscale: f32, base: f32, ff: Option<DevF>, neox: bool) -> Result<(), String> {
-        let pc = Pc::new().a(x).a(ff.unwrap_or(0)).i(heads as i32).i(hd as i32).i(n_dims as i32).i(pos0 as i32).f(pscale).f(base).i(neox as i32);
+    fn rope(&self, x: DevF, nb: usize, heads: usize, hd: usize, n_dims: usize, pos0: usize, pscale: f32, base: f32, ff: Option<DevF>, neox: bool, mscale: f32) -> Result<(), String> {
+        let pc = Pc::new().a(x).a(ff.unwrap_or(0)).i(heads as i32).i(hd as i32).i(n_dims as i32).i(pos0 as i32).f(pscale).f(base).i(neox as i32).f(mscale);
         self.dispatch(self.op(2)?, &pc, ((n_dims as u32 / 2).div_ceil(64), heads as u32, nb as u32))
     }
 

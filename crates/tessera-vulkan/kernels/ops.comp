@@ -24,7 +24,7 @@ void main() {
 }
 #elif OP == 2 // rope: invocation = (pair, head, token)
 layout(local_size_x = 64) in;
-layout(push_constant) uniform P { uint64_t x; uint64_t ff; int heads; int hd; int n_dims; int pos0; float pscale; float base; int neox; } p;
+layout(push_constant) uniform P { uint64_t x; uint64_t ff; int heads; int hd; int n_dims; int pos0; float pscale; float base; int neox; float mscale; } p;
 void main() {
     uint i = gl_GlobalInvocationID.x, h = gl_WorkGroupID.y, b = gl_WorkGroupID.z;
     if (i >= uint(p.n_dims / 2)) return;
@@ -32,7 +32,7 @@ void main() {
     uint v = (b * uint(p.heads) + h) * uint(p.hd);
     float theta = float(p.pos0 + int(b)) * p.pscale * pow(p.base, -(2.0 * float(i)) / float(p.n_dims));
     if (p.ff != 0ul) theta /= F(p.ff).v[i];
-    float s = sin(theta), c = cos(theta);
+    float s = sin(theta) * p.mscale, c = cos(theta) * p.mscale;
     uint a = p.neox != 0 ? i : 2u * i, bb = p.neox != 0 ? i + uint(p.n_dims / 2) : 2u * i + 1u;
     float x0 = x.v[v + a], x1 = x.v[v + bb];
     x.v[v + a] = x0 * c - x1 * s;

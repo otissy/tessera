@@ -53,7 +53,7 @@ impl Arch {
 
     /// GGUF stores Llama's Q/K so that neighbouring values form rotary pairs; the others use the NeoX half split.
     fn neox(self) -> bool {
-        !matches!(self, Arch::Llama | Arch::Granite | Arch::Olmo2 | Arch::SmolLM3)
+        !matches!(self, Arch::Llama | Arch::Granite | Arch::SmolLM3)
     }
 }
 
@@ -78,6 +78,8 @@ pub struct HParams {
     pub rope_base_swa: f32,
     /// linear RoPE scaling of the full-attention layers (positions are multiplied by this)
     pub rope_pos_scale: f32,
+    /// rotated values are multiplied by this (`rope.scaling.attn_factor`: Phi-3/4 LongRoPE), else 1
+    pub rope_mscale: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -262,6 +264,7 @@ impl Model {
             },
             rope_base_swa: f("rope.freq_base_swa").unwrap_or(if arch == Arch::Gemma3 { 10000.0 } else { f("rope.freq_base").unwrap_or(10000.0) }),
             rope_pos_scale,
+            rope_mscale: f("rope.scaling.attn_factor").unwrap_or(1.0),
         };
         let q_dim = n_head * head_dim;
         let kv_dim = n_head_kv * head_dim;
@@ -587,6 +590,8 @@ pub struct Session<'m> {
 
 /// Device buffers of a session running fully on the GPU (room for `cap` tokens per pass).
 struct GpuSession {
+    /// unique per session (its buffers), part of the key of a recorded pass
+    id: u64,
     kc: Vec<DevF>,
     vc: Vec<DevF>,
     cap: usize,
@@ -636,7 +641,9 @@ impl<'m> Session<'m> {
             kc.push(gr.alloc(n_ctx * kv_dim)?);
             vc.push(gr.alloc(n_ctx * kv_dim)?);
         }
+        static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Ok(GpuSession {
+            id: IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             kc,
             vc,
             cap,
@@ -698,11 +705,7 @@ impl<'m> Session<'m> {
         let gr = m.gpu.as_ref().and_then(|g| g.graph()).ok_or("no GPU graph")?;
         let gm = m.full_gpu.as_ref().ok_or("no GPU layers")?;
         let s = self.gpu.as_ref().unwrap();
-        let (ne, hd, eps, pos0) = (hp.n_embd, hp.head_dim, hp.eps, self.pos);
-        let (q_dim, kv_dim) = (hp.n_head * hd, hp.n_head_kv * hd);
-        let group = hp.n_head / hp.n_head_kv;
-        let neox = m.arch.neox();
-
+        let (ne, pos0) = (hp.n_embd, self.pos);
         let mut x = vec![0f32; nb * ne];
         for (b, &t) in tokens.iter().enumerate() {
             m.qm(m.embd).row_f32(t as usize, &mut x[b * ne..(b + 1) * ne]);
@@ -711,12 +714,44 @@ impl<'m> Session<'m> {
             x.iter_mut().for_each(|v| *v *= sc);
         }
         gr.write(s.x, &x)?;
-        // record everything from here and replay it with one launch (CUDA Graphs); the first pass of a session runs
-        // directly so scratch buffers get sized outside a recording
+        gr.set_pos(pos0)?;
+        let partial = gm.layers.len() < m.layers.len() || !m.gpu_output;
+        // record everything from here and run it with one launch (CUDA Graphs); the next pass of the same shape
+        // replays the recording (positions are read from GPU memory). The first pass of a session runs directly so
+        // scratch buffers get sized outside a recording.
         let record = self.pos > 0;
-        if record {
-            gr.begin()?;
+        let key = s.id << 16 | nb as u64;
+        if !(record && gr.replay(key)?) {
+            if record {
+                gr.begin()?;
+            }
+            self.queue_gpu(nb, partial)?;
+            if record {
+                gr.end(key)?;
+            }
         }
+        if partial {
+            // the rest runs on the CPU: one copy of the activations
+            let mut xh = vec![0f32; nb * ne];
+            gr.read(s.x, &mut xh)?;
+            return self.batch_pass(tokens, gm.layers.len(), Some(xh));
+        }
+        gr.read(s.logits, &mut self.logits)?;
+        self.pos += nb;
+        Ok(())
+    }
+
+    /// Queue the GPU layers (and the output, unless `partial`) for `nb` tokens whose embeddings are in `x`.
+    fn queue_gpu(&self, nb: usize, partial: bool) -> std::result::Result<(), String> {
+        let m = self.m;
+        let hp = &m.hp;
+        let gr = m.gpu.as_ref().and_then(|g| g.graph()).ok_or("no GPU graph")?;
+        let gm = m.full_gpu.as_ref().ok_or("no GPU layers")?;
+        let s = self.gpu.as_ref().unwrap();
+        let (ne, hd, eps, pos0) = (hp.n_embd, hp.head_dim, hp.eps, self.pos);
+        let (q_dim, kv_dim) = (hp.n_head * hd, hp.n_head_kv * hd);
+        let group = hp.n_head / hp.n_head_kv;
+        let neox = m.arch.neox();
         let mm = |t: TRef, x: DevF, y: DevF| gr.matmul(t.dev.expect("on the GPU"), t.ty, t.rows, t.cols, x, y, nb);
         for (l, (layer, gl)) in m.layers.iter().zip(&gm.layers).enumerate() {
             let Ffn::Dense { gate, up, down } = &layer.ffn else { return Err("MoE layers don't run fully on the GPU yet".into()) };
@@ -740,8 +775,8 @@ impl<'m> Session<'m> {
                 gr.rms_norm(s.k, w, s.k, hd, nb * hp.n_head_kv, eps)?;
             }
             let (base, pscale) = if layer.swa { (hp.rope_base_swa, 1.0) } else { (hp.rope_base, hp.rope_pos_scale) };
-            gr.rope(s.q, nb, hp.n_head, hd, hp.rope_dims, pos0, pscale, base, gm.rope_freqs, neox)?;
-            gr.rope(s.k, nb, hp.n_head_kv, hd, hp.rope_dims, pos0, pscale, base, gm.rope_freqs, neox)?;
+            gr.rope(s.q, nb, hp.n_head, hd, hp.rope_dims, pos0, pscale, base, gm.rope_freqs, neox, hp.rope_mscale)?;
+            gr.rope(s.k, nb, hp.n_head_kv, hd, hp.rope_dims, pos0, pscale, base, gm.rope_freqs, neox, hp.rope_mscale)?;
             gr.store_kv(s.k, s.kc[l], kv_dim, pos0, nb * kv_dim)?;
             gr.store_kv(s.v, s.vc[l], kv_dim, pos0, nb * kv_dim)?;
             let window = if layer.swa { hp.window.unwrap_or(0) } else { 0 };
@@ -761,23 +796,11 @@ impl<'m> Session<'m> {
             }
             gr.add(s.x, s.o, nb * ne)?;
         }
-        if gm.layers.len() < m.layers.len() || !m.gpu_output {
-            if record {
-                gr.end()?;
-            }
-            // the rest runs on the CPU: one copy of the activations
-            let mut xh = vec![0f32; nb * ne];
-            gr.read(s.x, &mut xh)?;
-            return self.batch_pass(tokens, gm.layers.len(), Some(xh));
+        if !partial {
+            let last = s.x + ((nb - 1) * ne * 4) as u64;
+            gr.rms_norm(last, gm.output_norm, s.xn, ne, 1, eps)?;
+            gr.matmul(m.output.dev.expect("on the GPU"), m.output.ty, m.output.rows, m.output.cols, s.xn, s.logits, 1)?;
         }
-        let last = s.x + ((nb - 1) * ne * 4) as u64;
-        gr.rms_norm(last, gm.output_norm, s.xn, ne, 1, eps)?;
-        gr.matmul(m.output.dev.expect("on the GPU"), m.output.ty, m.output.rows, m.output.cols, s.xn, s.logits, 1)?;
-        if record {
-            gr.end()?;
-        }
-        gr.read(s.logits, &mut self.logits)?;
-        self.pos += nb;
         Ok(())
     }
 
@@ -825,6 +848,12 @@ impl<'m> Session<'m> {
         let table = |b: usize, base: f32, pscale: f32| {
             let mut t = Vec::new();
             ops::rope_table((pos0 + b) as f32 * pscale, hp.rope_dims, base, freqs, &mut t);
+            if hp.rope_mscale != 1.0 {
+                t.iter_mut().for_each(|(c, s)| {
+                    *c *= hp.rope_mscale;
+                    *s *= hp.rope_mscale;
+                });
+            }
             t
         };
         let tables: Vec<Vec<(f32, f32)>> = (0..nb).map(|b| table(b, hp.rope_base, hp.rope_pos_scale)).collect();

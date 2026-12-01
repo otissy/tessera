@@ -40,19 +40,31 @@ pub trait Graph {
     fn matmul(&self, w: DevMat, ty: GgmlType, rows: usize, cols: usize, x: DevF, y: DevF, nb: usize) -> Result<(), String>;
     /// `rows` rows of `n`: out = x / rms(x) * w (in place allowed)
     fn rms_norm(&self, x: DevF, w: DevF, out: DevF, n: usize, rows: usize, eps: f32) -> Result<(), String>;
+    /// Rotary embedding; the rotated values are also multiplied by `mscale` (1 for most models).
     #[allow(clippy::too_many_arguments)]
-    fn rope(&self, x: DevF, nb: usize, heads: usize, hd: usize, n_dims: usize, pos0: usize, pscale: f32, base: f32, ff: Option<DevF>, neox: bool) -> Result<(), String>;
+    fn rope(&self, x: DevF, nb: usize, heads: usize, hd: usize, n_dims: usize, pos0: usize, pscale: f32, base: f32, ff: Option<DevF>, neox: bool, mscale: f32) -> Result<(), String>;
     #[allow(clippy::too_many_arguments)]
     fn attention(&self, q: DevF, kc: DevF, vc: DevF, out: DevF, scratch: DevF, nb: usize, n_head: usize, group: usize, hd: usize, kv_dim: usize, pos0: usize, window: usize, scale: f32, n_ctx: usize) -> Result<(), String>;
     fn add(&self, x: DevF, y: DevF, n: usize) -> Result<(), String>;
     fn add_bias(&self, x: DevF, bias: DevF, n: usize, total: usize) -> Result<(), String>;
     fn glu(&self, g: DevF, u: DevF, n: usize, gelu: bool) -> Result<(), String>;
     fn store_kv(&self, src: DevF, cache: DevF, n: usize, pos0: usize, total: usize) -> Result<(), String>;
-    /// Start recording the operations that follow (CUDA Graphs); `end` replays them with one launch.
+    /// The position the next forward pass starts at, for backends that read it from GPU memory (so a recorded
+    /// pass can be replayed for the next token). The `pos0` given to rope / attention / store_kv must equal it.
+    fn set_pos(&self, _pos: usize) -> Result<(), String> {
+        Ok(())
+    }
+    /// Run the pass recorded under `key` again (after `set_pos` and the new inputs are written), if there is
+    /// one and nothing it uses has moved. False: record it instead.
+    fn replay(&self, _key: u64) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// Start recording the operations that follow (CUDA Graphs); `end` runs them with one launch and keeps the
+    /// recording under `key` for `replay`.
     fn begin(&self) -> Result<(), String> {
         Ok(())
     }
-    fn end(&self) -> Result<(), String> {
+    fn end(&self, _key: u64) -> Result<(), String> {
         Ok(())
     }
 }
