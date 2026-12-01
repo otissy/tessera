@@ -47,6 +47,15 @@ api! {
     cuMemcpyDtoH_v2: fn(*mut c_void, CuDevPtr, usize);
     cuLaunchKernel: fn(CuFunction, u32, u32, u32, u32, u32, u32, u32, *mut c_void, *mut *mut c_void, *mut *mut c_void);
     cuGetErrorName: fn(CuResult, *mut *const c_char);
+    cuStreamCreate: fn(*mut *mut c_void, u32);
+    cuStreamSynchronize: fn(*mut c_void);
+    cuStreamBeginCapture_v2: fn(*mut c_void, u32);
+    cuStreamEndCapture: fn(*mut c_void, *mut *mut c_void);
+    cuGraphInstantiateWithFlags: fn(*mut *mut c_void, *mut c_void, u64);
+    cuGraphExecUpdate_v2: fn(*mut c_void, *mut c_void, *mut [u64; 3]);
+    cuGraphLaunch: fn(*mut c_void, *mut c_void);
+    cuGraphDestroy: fn(*mut c_void);
+    cuGraphExecDestroy: fn(*mut c_void);
 }
 
 // ---- the shared library ----
@@ -105,9 +114,18 @@ struct Scratch {
     y_cap: usize,
 }
 
+/// The recorded forward pass (CUDA Graph) replayed every token.
+struct Replay {
+    exec: *mut c_void,
+}
+
 pub struct Cuda {
     api: Api,
     ctx: CuContext,
+    /// all kernels go to this stream (so they can be recorded)
+    stream: *mut c_void,
+    replay: Mutex<Replay>,
+    graphs: bool,
     funcs: Vec<(GgmlType, CuFunction)>,
     /// faster kernels (decode once, up to 8 tokens per weight pass) for the common formats
     fast: Vec<(GgmlType, CuFunction)>,
@@ -176,6 +194,8 @@ impl Cuda {
             let mut ctx = std::ptr::null_mut();
             check(&api, (api.cuDevicePrimaryCtxRetain)(&mut ctx, dev), "cuDevicePrimaryCtxRetain")?;
             check(&api, (api.cuCtxSetCurrent)(ctx), "cuCtxSetCurrent")?;
+            let mut stream = std::ptr::null_mut();
+            check(&api, (api.cuStreamCreate)(&mut stream, 1), "cuStreamCreate")?;
             let ptx = std::ffi::CString::new(PTX).map_err(|_| "PTX contains a zero byte")?;
             let mut module = std::ptr::null_mut();
             check(&api, (api.cuModuleLoadData)(&mut module, ptx.as_ptr() as *const c_void), "loading the kernels (cuModuleLoadData)")?;
@@ -220,6 +240,9 @@ impl Cuda {
             Ok(Cuda {
                 api,
                 ctx,
+                stream,
+                replay: Mutex::new(Replay { exec: std::ptr::null_mut() }),
+                graphs: std::env::var_os("TESSERA_CUDA_NO_GRAPHS").is_none(),
                 funcs,
                 fast,
                 dp4a,
@@ -290,7 +313,7 @@ impl Cuda {
     fn launch(&self, f: CuFunction, grid: (u32, u32), block: u32, mut a: Args) -> Result<(), String> {
         let mut ptrs: Vec<*mut c_void> = a.slots.iter_mut().map(|s| s.as_mut_ptr() as *mut c_void).collect();
         self.check(
-            unsafe { (self.api.cuLaunchKernel)(f, grid.0.max(1), grid.1.max(1), 1, block, 1, 1, 0, std::ptr::null_mut(), ptrs.as_mut_ptr(), std::ptr::null_mut()) },
+            unsafe { (self.api.cuLaunchKernel)(f, grid.0.max(1), grid.1.max(1), 1, block, 1, 1, 0, self.stream, ptrs.as_mut_ptr(), std::ptr::null_mut()) },
             "launching a kernel",
         )
     }
@@ -331,6 +354,10 @@ impl Cuda {
         self.launch(f, (gx, nb as u32), 32 * WARPS, Args::new().p(self.base(w)).p(x).p(y).i(rows as i32).i(cols as i32))
     }
 
+    fn sync(&self) -> Result<(), String> {
+        self.check(unsafe { (self.api.cuStreamSynchronize)(self.stream) }, "cuStreamSynchronize")
+    }
+
     fn base(&self, w: DevMat) -> u64 {
         self.bufs.lock().unwrap_or_else(|e| e.into_inner())[w.buf].0 + w.offset as u64
     }
@@ -347,6 +374,7 @@ impl Graph for Cuda {
     }
 
     fn read(&self, d: DevF, out: &mut [f32]) -> Result<(), String> {
+        self.sync()?;
         self.check(unsafe { (self.api.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, d, out.len() * 4) }, "copying from the GPU")
     }
 
@@ -395,6 +423,54 @@ impl Graph for Cuda {
 
     fn store_kv(&self, src: DevF, cache: DevF, n: usize, pos0: usize, total: usize) -> Result<(), String> {
         self.launch(self.op("store_kv")?, ((total as u32).div_ceil(256), 1), 256, Args::new().p(src).p(cache).i(n as i32).i(pos0 as i32).i(total as i32))
+    }
+
+    fn begin(&self) -> Result<(), String> {
+        self.begin_capture()
+    }
+
+    fn end(&self) -> Result<(), String> {
+        self.end_capture()
+    }
+}
+
+impl Cuda {
+    fn begin_capture(&self) -> Result<(), String> {
+        if !self.graphs {
+            return Ok(());
+        }
+        self.current()?;
+        // relaxed: other threads may still use the driver while we record
+        self.check(unsafe { (self.api.cuStreamBeginCapture_v2)(self.stream, 2) }, "cuStreamBeginCapture")
+    }
+
+    fn end_capture(&self) -> Result<(), String> {
+        if !self.graphs {
+            return Ok(());
+        }
+        let mut graph = std::ptr::null_mut();
+        self.check(unsafe { (self.api.cuStreamEndCapture)(self.stream, &mut graph) }, "cuStreamEndCapture")?;
+        let mut r = self.replay.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            // same shape as last time (the usual case while generating): just update the parameters
+            let mut info = [0u64; 3];
+            let updated = !r.exec.is_null() && (self.api.cuGraphExecUpdate_v2)(r.exec, graph, &mut info) == 0;
+            if !updated {
+                if !r.exec.is_null() {
+                    (self.api.cuGraphExecDestroy)(r.exec);
+                    r.exec = std::ptr::null_mut();
+                }
+                let mut exec = std::ptr::null_mut();
+                let res = (self.api.cuGraphInstantiateWithFlags)(&mut exec, graph, 0);
+                if res != 0 {
+                    (self.api.cuGraphDestroy)(graph);
+                    return self.check(res, "cuGraphInstantiate");
+                }
+                r.exec = exec;
+            }
+            (self.api.cuGraphDestroy)(graph);
+            self.check((self.api.cuGraphLaunch)(r.exec, self.stream), "cuGraphLaunch")
+        }
     }
 }
 
@@ -453,6 +529,7 @@ impl Backend for Cuda {
         }
         self.check(unsafe { (self.api.cuMemcpyHtoD_v2)(s.x, x.as_ptr() as *const c_void, xb) }, "copying activations")?;
         self.launch_matmul(w, ty, rows, cols, s.x, s.y, nb)?;
+        self.sync()?;
         self.check(unsafe { (self.api.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, s.y, yb) }, "copying results back")?;
         Ok(())
     }

@@ -603,6 +603,12 @@ impl<'m> Session<'m> {
             x.iter_mut().for_each(|v| *v *= sc);
         }
         gr.write(s.x, &x)?;
+        // record everything from here and replay it with one launch (CUDA Graphs); the first pass of a session runs
+        // directly so scratch buffers get sized outside a recording
+        let record = self.pos > 0;
+        if record {
+            gr.begin()?;
+        }
         let mm = |t: TRef, x: DevF, y: DevF| gr.matmul(t.dev.expect("on the GPU"), t.ty, t.rows, t.cols, x, y, nb);
         for (l, (layer, gl)) in m.layers.iter().zip(&gm.layers).enumerate() {
             let Ffn::Dense { gate, up, down } = &layer.ffn else { return Err("MoE layers don't run fully on the GPU yet".into()) };
@@ -648,6 +654,9 @@ impl<'m> Session<'m> {
             gr.add(s.x, s.o, nb * ne)?;
         }
         if gm.layers.len() < m.layers.len() || !m.gpu_output {
+            if record {
+                gr.end()?;
+            }
             // the rest runs on the CPU: one copy of the activations
             let mut xh = vec![0f32; nb * ne];
             gr.read(s.x, &mut xh)?;
@@ -656,6 +665,9 @@ impl<'m> Session<'m> {
         let last = s.x + ((nb - 1) * ne * 4) as u64;
         gr.rms_norm(last, gm.output_norm, s.xn, ne, 1, eps)?;
         gr.matmul(m.output.dev.expect("on the GPU"), m.output.ty, m.output.rows, m.output.cols, s.xn, s.logits, 1)?;
+        if record {
+            gr.end()?;
+        }
         gr.read(s.logits, &mut self.logits)?;
         self.pos += nb;
         Ok(())

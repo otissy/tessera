@@ -48,4 +48,11 @@ pub trait Graph {
     fn add_bias(&self, x: DevF, bias: DevF, n: usize, total: usize) -> Result<(), String>;
     fn glu(&self, g: DevF, u: DevF, n: usize, gelu: bool) -> Result<(), String>;
     fn store_kv(&self, src: DevF, cache: DevF, n: usize, pos0: usize, total: usize) -> Result<(), String>;
+    /// Start recording the operations that follow (CUDA Graphs); `end` replays them with one launch.
+    fn begin(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn end(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
