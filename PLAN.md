@@ -39,6 +39,15 @@ We pool devices into one engine: PC + laptop + server (+ phone later) run one mo
   background servers as freely.
 Build after step 5 (it reuses the CPU/GPU/SSD placement planner: a remote device is just another tier).
 
+## GPU (user 2026-12-01: CUDA and Vulkan both at once)
+- One backend interface; weights uploaded once in their GGUF block layout; layers that don't fit in VRAM stay on
+  the CPU (Strata-style split, chosen automatically from free VRAM; later re-balanced under load).
+- CUDA: kernels in CUDA C -> PTX (nvcc in CI, PTX checked in so Windows builds need no toolkit); runtime through the
+  NVIDIA driver API loaded at runtime (nvcuda.dll / libcuda.so), no SDK on the user's PC. No GPU in CI: speed and
+  correctness runs on the user's RTX 3050 (short runs are OK there).
+- Vulkan: GLSL compute -> SPIR-V; hand-written loader bindings; CI checks results on Mesa lavapipe (software Vulkan).
+- First milestone: matrix products on the GPU (activations copied per product); then the whole layer on the GPU.
+
 ## Self-tuning and fallback (user 2026-12-01)
 - `tessera tune` (built): Harness 2's idea applied to speed: try setups on this machine (threads for prompt and
   for generation, tokens per weight pass, batch), keep the fastest, remember per CPU + model, used automatically.
