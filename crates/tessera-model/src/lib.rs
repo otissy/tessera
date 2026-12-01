@@ -550,6 +550,21 @@ impl Model {
         })
     }
 
+    /// Bytes of a layer's weight matrices.
+    fn layer_bytes(l: &Layer) -> u64 {
+        let mixer: usize = match &l.gdn {
+            Some(gd) => [gd.qkv, gd.z, gd.beta, gd.alpha, gd.out].iter().map(|t| t.len).sum(),
+            None => [l.wq, l.wk, l.wv, l.wo].iter().map(|t| t.len).sum(),
+        };
+        let ffn: usize = match &l.ffn {
+            Ffn::Dense { gate, up, down } => gate.len + up.len + down.len,
+            Ffn::Moe { router, gate, up, down, shared } => {
+                router.len + gate.len + up.len + down.len + shared.as_ref().map_or(0, |sh| sh.gate.len + sh.up.len + sh.down.len)
+            }
+        };
+        (mixer + ffn) as u64
+    }
+
     /// Upload weights to the GPU while they fit (leaving room for the GPU's own needs).
     fn place(&mut self, g: Arc<dyn Backend>) -> Result<()> {
         const RESERVE: u64 = 400 << 20;
@@ -564,7 +579,74 @@ impl Model {
         };
         // TESSERA_GPU_LAYERS=N: at most N layers on the GPU (to test the split, or leave VRAM for something else)
         let max_layers = std::env::var("TESSERA_GPU_LAYERS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
+        // Mixture-of-experts models bigger than the GPU: everything but the routed experts goes first (attention,
+        // delta-net, router, shared expert, then the output), the experts fill what is left, in layer order; the
+        // rest of the experts run on the CPU (Strata-style split). Each token reads only a few experts, so the
+        // per-token work that is the same for every token is what the GPU should hold.
+        let total: u64 = self.layers.iter().map(Self::layer_bytes).sum::<u64>() + self.output.len as u64;
+        let moe = self.layers.iter().any(|l| matches!(l.ffn, Ffn::Moe { .. }));
+        let hybrid = moe && total > free && std::env::var_os("TESSERA_MOE_IN_ORDER").is_none();
+        if hybrid {
+            for layer in self.layers.iter_mut().take(max_layers) {
+                let mut ts: Vec<&mut TRef> = match &mut layer.gdn {
+                    Some(gd) => vec![&mut gd.qkv, &mut gd.z, &mut gd.beta, &mut gd.alpha, &mut gd.out],
+                    None => vec![&mut layer.wq, &mut layer.wk, &mut layer.wv, &mut layer.wo],
+                };
+                match &mut layer.ffn {
+                    Ffn::Dense { gate, up, down } => ts.extend([gate, up, down]),
+                    Ffn::Moe { router, shared, .. } => {
+                        ts.push(router);
+                        if let Some(sh) = shared {
+                            ts.extend([&mut sh.gate, &mut sh.up, &mut sh.down]);
+                        }
+                    }
+                }
+                for t in ts {
+                    if fits(t, free) {
+                        up(t, &mut free)?;
+                    }
+                }
+            }
+            if fits(&self.output, free) {
+                let mut o = self.output;
+                up(&mut o, &mut free)?;
+                self.output = o;
+            }
+            let mut in_order = true;
+            for layer in self.layers.iter_mut().take(max_layers) {
+                let all_up = |l: &Layer| -> bool {
+                    let mixer = match &l.gdn {
+                        Some(gd) => [gd.qkv, gd.z, gd.beta, gd.alpha, gd.out].iter().all(|t| t.dev.is_some()),
+                        None => [l.wq, l.wk, l.wv, l.wo].iter().all(|t| t.dev.is_some()),
+                    };
+                    mixer
+                        && match &l.ffn {
+                            Ffn::Dense { gate, up, down } => [gate, up, down].iter().all(|t| t.dev.is_some()),
+                            Ffn::Moe { router, gate, up, down, shared } => {
+                                [router, gate, up, down].iter().all(|t| t.dev.is_some())
+                                    && shared.as_ref().map_or(true, |sh| [sh.gate, sh.up, sh.down].iter().all(|t| t.dev.is_some()))
+                            }
+                        }
+                };
+                if let Ffn::Moe { gate: eg, up: eu, down: ed, .. } = &mut layer.ffn {
+                    let need = (eg.len + eu.len + ed.len) as u64;
+                    if need <= free && [&*eg, &*eu, &*ed].iter().all(|t| fits(t, free)) {
+                        for t in [eg, eu, ed] {
+                            up(t, &mut free)?;
+                        }
+                    }
+                }
+                in_order &= all_up(layer);
+                if in_order {
+                    self.gpu_layers += 1;
+                }
+            }
+            self.gpu_output = self.output.dev.is_some();
+        }
         for layer in self.layers.iter_mut() {
+            if hybrid {
+                break;
+            }
             if self.gpu_layers >= max_layers {
                 break;
             }
@@ -590,7 +672,7 @@ impl Model {
             }
             self.gpu_layers += 1;
         }
-        if self.gpu_layers == self.layers.len() && fits(&self.output, free) {
+        if self.gpu_layers == self.layers.len() && self.output.dev.is_none() && fits(&self.output, free) {
             let mut o = self.output;
             up(&mut o, &mut free)?;
             self.output = o;
