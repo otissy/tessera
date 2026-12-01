@@ -38,6 +38,7 @@ api! {
     cuDeviceGet: fn(*mut CuDevice, i32);
     cuDeviceGetName: fn(*mut c_char, i32, CuDevice);
     cuDeviceTotalMem_v2: fn(*mut usize, CuDevice);
+    cuDeviceGetAttribute: fn(*mut i32, i32, CuDevice);
     cuDevicePrimaryCtxRetain: fn(*mut CuContext, CuDevice);
     cuCtxSetCurrent: fn(CuContext);
     cuCtxSynchronize: fn();
@@ -171,6 +172,9 @@ pub struct Cuda {
     scratch: Mutex<Scratch>,
     /// kernel names for the profiler
     names: Vec<(CuFunction, String)>,
+    /// streaming multiprocessors (to size the flash attention key splits)
+    sms: usize,
+    flash: bool,
     prof: Option<Mutex<Prof>>,
 }
 
@@ -224,6 +228,11 @@ impl Cuda {
             let name = CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned();
             let mut total = 0usize;
             check(&api, (api.cuDeviceTotalMem_v2)(&mut total, dev), "cuDeviceTotalMem")?;
+            let mut sms = 0i32;
+            // CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
+            if (api.cuDeviceGetAttribute)(&mut sms, 16, dev) != 0 {
+                sms = 16;
+            }
             let mut ctx = std::ptr::null_mut();
             check(&api, (api.cuDevicePrimaryCtxRetain)(&mut ctx, dev), "cuDevicePrimaryCtxRetain")?;
             check(&api, (api.cuCtxSetCurrent)(ctx), "cuCtxSetCurrent")?;
@@ -283,7 +292,10 @@ impl Cuda {
             }
             // whole-layer kernels: optional, older PTX may not have them
             let mut ops = Vec::new();
-            for k in ["rms_norm", "rope", "attention", "add", "add_bias", "glu", "store_kv", "attention2", "rope_x", "store_kv_x", "attention2_x"] {
+            for k in [
+                "rms_norm", "rope", "attention", "add", "add_bias", "glu", "store_kv", "attention2", "rope_x", "store_kv_x", "attention2_x", "flash_attn_64",
+                "flash_attn_128", "flash_attn_256", "flash_combine",
+            ] {
                 let mut f = std::ptr::null_mut();
                 let kn = std::ffi::CString::new(k).unwrap();
                 if (api.cuModuleGetFunction)(&mut f, module, kn.as_ptr()) == 0 {
@@ -360,6 +372,8 @@ impl Cuda {
                 scratch: Mutex::new(Scratch { x: 0, x_cap: 0, y: 0, y_cap: 0 }),
                 names,
                 prof,
+                sms: sms.max(1) as usize,
+                flash: std::env::var_os("TESSERA_CUDA_NO_FLASH").is_none(),
             })
         }
     }
@@ -572,6 +586,45 @@ impl Graph for Cuda {
     }
 
     fn attention(&self, q: DevF, kc: DevF, vc: DevF, out: DevF, scratch: DevF, nb: usize, n_head: usize, group: usize, hd: usize, kv_dim: usize, pos0: usize, window: usize, scale: f32, n_ctx: usize) -> Result<(), String> {
+        // flash attention: K/V tiles through shared memory, online softmax, key splits when there are few blocks
+        let fa = match hd {
+            1..=64 => Some(("flash_attn_64", 32, 64)),
+            65..=128 => Some(("flash_attn_128", 16, 128)),
+            129..=256 => Some(("flash_attn_256", 8, 256)),
+            _ => None,
+        };
+        if let Some((name, rows_per_block, hdm)) = fa.filter(|_| self.flash) {
+            if let (Ok(f), Ok(comb)) = (self.op(name), self.op("flash_combine")) {
+                let blocks = (n_head / group) * (nb * group).div_ceil(rows_per_block);
+                let target = 4 * self.sms;
+                let n_split = if blocks >= target { 1 } else { target.div_ceil(blocks).max(n_ctx.div_ceil(2048)) };
+                // the partial results go to `scratch` (at least n_ctx floats per row)
+                let n_split = n_split.min(64).min(n_ctx / (hdm + 2)).max(1);
+                let a = Args::new()
+                    .p(q)
+                    .p(kc)
+                    .p(vc)
+                    .p(out)
+                    .p(scratch)
+                    .i(nb as i32)
+                    .i(n_head as i32)
+                    .i(group as i32)
+                    .i(hd as i32)
+                    .i(kv_dim as i32)
+                    .i(pos0 as i32)
+                    .p(self.pos_ptr(pos0))
+                    .i(window as i32)
+                    .f(scale)
+                    .i(n_split as i32);
+                self.launch(f, (((n_head / group) * n_split) as u32, (nb * group).div_ceil(rows_per_block) as u32), 128, a)?;
+                if n_split > 1 {
+                    let rows = nb * n_head;
+                    let a = Args::new().p(scratch).p(out).i(rows as i32).i(hd as i32).i(n_split as i32).i(hdm as i32 + 2);
+                    self.launch(comb, ((rows as u32).div_ceil(4), 1), 128, a)?;
+                }
+                return Ok(());
+            }
+        }
         let a = Args::new().p(q).p(kc).p(vc).p(out).p(scratch).i(n_head as i32).i(group as i32).i(hd as i32).i(kv_dim as i32).i(pos0 as i32);
         let (f, a) = match self.op("attention2_x") {
             Ok(f) => (f, a.p(self.pos_ptr(pos0))),

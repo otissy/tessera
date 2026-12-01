@@ -25,6 +25,39 @@ def sh(cmd):
     return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
+def llama_tokens(model, prompt, n):
+    """llama.cpp's greedy continuation as token ids (llama-server, return_tokens), or None."""
+    import json
+    import socket
+    import time
+    import urllib.request
+    with socket.socket() as so:
+        so.bind(("127.0.0.1", 0))
+        port = so.getsockname()[1]
+    srv = subprocess.Popen([os.path.join(llama_dir, "llama-server"), "-m", model, "--port", str(port), "-c", "512", "-t", "4"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    try:
+        url = f"http://127.0.0.1:{port}"
+        for _ in range(600):
+            try:
+                with urllib.request.urlopen(url + "/health", timeout=2) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.5)
+        body = {"prompt": prompt, "n_predict": int(n), "temperature": 0, "top_k": 1, "return_tokens": True, "cache_prompt": False}
+        req = urllib.request.Request(url + "/completion", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=600) as r:
+            toks = json.loads(r.read()).get("tokens") or None
+        return toks
+    except Exception as e:
+        print("  llama-server:", e)
+        return None
+    finally:
+        srv.terminate()
+        srv.wait()
+
+
 def ids(out):
     lines = [l for l in out.splitlines() if l.strip().startswith("[")]
     return lines[-1].strip() if lines else "(none)"
@@ -67,16 +100,25 @@ for spec in sys.argv[3:]:
         print("  generation: identical")
     else:
         # Greedy text can flip at a near-tie (llama.cpp itself picks different kernels on different CPUs), so check
-        # how Tessera ranks every token of llama.cpp's text instead: each must be Tessera's 1st choice or a close 2nd.
+        # how Tessera ranks every token llama.cpp generated (its exact ids, from llama-server): each must be Tessera's
+        # 1st choice or within a small logit gap of it.
         print(f"  generation: same for the first {common} characters, then differs")
-        _, c, ec = sh([tessera, "check", model, prompt, a])
+        import re
+        toks = llama_tokens(model, prompt, n)
+        if toks:
+            _, c, ec = sh([tessera, "check", model, prompt, "ids:" + ",".join(map(str, toks))])
+        else:
+            _, c, ec = sh([tessera, "check", model, prompt, a])
         line = (c.strip().splitlines() or ["(nothing)"])[-1]
         print("  " + line if line else "  check failed: " + ec[-500:])
-        import re
-        m = re.search(r"(\d+) tokens, (\d+) ranked first, worst rank (\d+) \(logit gap ([\d.]+)\)", line)
-        # re-tokenising another engine's text doesn't always give back its exact tokens, so a few odd ranks are
-        # normal; a real bug shows up as low agreement everywhere
-        ok = bool(m) and int(m.group(2)) >= 0.9 * int(m.group(1))
+        m = re.search(r"(\d+) tokens, (\d+) ranked first, worst rank (\d+) \(logit gap ([\d.]+)\), largest gap ([\d.]+)", line)
+        if toks:
+            # exact tokens: every one within a near-tie of Tessera's best
+            ok = bool(m) and float(m.group(5)) <= 1.0
+        else:
+            # re-tokenising another engine's text doesn't always give back its exact tokens, so a few odd ranks are
+            # normal; a real bug shows up as low agreement everywhere
+            ok = bool(m) and int(m.group(2)) >= 0.9 * int(m.group(1))
         print("  near-tie only: OK" if ok else "  REAL DIFFERENCE")
         failed |= not ok
 

@@ -56,13 +56,23 @@ fn check(model: &str, prompt: &str, cont: &str) -> Result<(), String> {
     let model = open_model(model)?;
     let tok = &model.tokenizer;
     let p = tok.encode(prompt, true, true);
-    let full = tok.encode(&format!("{prompt}{cont}"), true, true);
+    // "ids:1,2,3": the continuation as exact token ids (another engine's output), else text to tokenise
+    let full = match cont.strip_prefix("ids:") {
+        Some(list) => {
+            let mut f = p.clone();
+            for t in list.split(',').filter(|t| !t.is_empty()) {
+                f.push(t.trim().parse().map_err(|_| format!("bad token id {t:?}"))?);
+            }
+            f
+        }
+        None => tok.encode(&format!("{prompt}{cont}"), true, true),
+    };
     if full.len() <= p.len() || full[..p.len()] != p[..] {
         return Err("the continuation doesn't extend the prompt's tokens cleanly".into());
     }
     let mut sess = Session::new(&model, full.len() + 1, std::thread::available_parallelism().map_or(4, |n| n.get()));
     let mut logits = sess.forward_batch(&p)?.to_vec();
-    let (mut top1, mut worst, mut worst_gap) = (0usize, 1usize, 0f32);
+    let (mut top1, mut worst, mut worst_gap, mut max_gap) = (0usize, 1usize, 0f32, 0f32);
     let n = full.len() - p.len();
     for &t in &full[p.len()..] {
         let lt = logits[t as usize];
@@ -71,13 +81,14 @@ fn check(model: &str, prompt: &str, cont: &str) -> Result<(), String> {
         if rank == 1 {
             top1 += 1;
         }
+        max_gap = max_gap.max(best - lt);
         if rank > worst || (rank == worst && best - lt > worst_gap) {
             worst = rank;
             worst_gap = best - lt;
         }
         logits = sess.forward(t)?.to_vec();
     }
-    println!("check: {n} tokens, {top1} ranked first, worst rank {worst} (logit gap {worst_gap:.3})");
+    println!("check: {n} tokens, {top1} ranked first, worst rank {worst} (logit gap {worst_gap:.3}), largest gap {max_gap:.3}");
     Ok(())
 }
 
