@@ -147,6 +147,8 @@ pub struct Cuda {
     graphs: bool,
     /// device int with the current position (read by the _p kernels), the value last written (-1: none)
     pos_dev: CuDevPtr,
+    /// one counter per KV head for flash_decode2's in-kernel merge (zero between launches)
+    cnt_dev: CuDevPtr,
     pos_now: AtomicI64,
     /// false once the current recording used an immediate position
     replayable: AtomicBool,
@@ -167,6 +169,8 @@ pub struct Cuda {
     /// (activation, length) the 8-bit scratch holds now: q/k/v and gate/up read the same input, quantise it once.
     /// Cleared by every other launch and every copy to the GPU.
     q8_src: Mutex<Option<(u64, usize)>>,
+    /// (activation, length, xq, xd) of an 8-bit copy kept elsewhere in the scratch (the GLU output's)
+    q8_y: Mutex<Option<(u64, usize, u64, u64)>>,
     quantize: Option<CuFunction>,
     /// device scratch for the 8-bit activation (capacity in values)
     q8: Mutex<(u64, u64, usize)>,
@@ -323,7 +327,9 @@ impl Cuda {
                 "rms_norm", "rope", "attention", "add", "add_bias", "glu", "store_kv", "attention2", "rope_x", "store_kv_x", "attention2_x", "flash_attn_64",
                 "flash_attn_128", "flash_attn_256", "flash_combine", "add_rms_norm", "qkv_post", "moe_route", "moe_combine", "qkv_post_h",
                 "flash_attn_h_64", "flash_attn_h_128", "flash_attn_h_256", "flash_decode_64", "flash_decode_128", "flash_decode_256",
-                "flash_decode_h_64", "flash_decode_h_128", "flash_decode_h_256", "rms_norm_q8", "mvq3",
+                "flash_decode_h_64", "flash_decode_h_128", "flash_decode_h_256", "rms_norm_q8", "mvq3", "flash_decode2_64",
+                "flash_decode2_128", "flash_decode2_256", "flash_decode2_h_64", "flash_decode2_h_128", "flash_decode2_h_256",
+                "mvq_glu_q8_q8_0", "mvq_glu_q8_q4_0", "mvq_glu_q8_q4_k", "mvq_glu_q8_q6_k",
             ] {
                 let mut f = std::ptr::null_mut();
                 let kn = std::ffi::CString::new(k).unwrap();
@@ -333,6 +339,10 @@ impl Cuda {
             }
             let mut pos_dev = 0;
             check(&api, (api.cuMemAlloc_v2)(&mut pos_dev, 256), "cuMemAlloc")?;
+            let mut cnt_dev = 0;
+            check(&api, (api.cuMemAlloc_v2)(&mut cnt_dev, 4096 * 4), "cuMemAlloc")?;
+            let zeros = vec![0u8; 4096 * 4];
+            check(&api, (api.cuMemcpyHtoD_v2)(cnt_dev, zeros.as_ptr() as *const c_void, zeros.len()), "copying to the GPU")?;
             let mut names: Vec<(CuFunction, String)> = Vec::new();
             for (ty, f) in funcs.iter().chain(&fast).chain(&dp4a).chain(&deq) {
                 names.push((*f, format!("{ty}")));
@@ -394,6 +404,7 @@ impl Cuda {
                 replay: Mutex::new(Replay { exec: std::ptr::null_mut(), key: None, moved: 0 }),
                 graphs: std::env::var_os("TESSERA_CUDA_NO_GRAPHS").is_none() && prof.is_none(),
                 pos_dev,
+                cnt_dev,
                 pos_now: AtomicI64::new(-1),
                 replayable: AtomicBool::new(false),
                 moved: AtomicU64::new(0),
@@ -405,6 +416,7 @@ impl Cuda {
                 dp4a_id,
                 dp4a_id_glu,
                 q8_src: Mutex::new(None),
+                q8_y: Mutex::new(None),
                 quantize,
                 q8: Mutex::new((q8x, q8d, Q8_CAP)),
                 deq,
@@ -479,6 +491,7 @@ impl Cuda {
 
     fn launch(&self, f: CuFunction, grid: (u32, u32), block: u32, a: Args) -> Result<(), String> {
         *self.q8_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.q8_y.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.launch_keep(f, grid, block, a)
     }
 
@@ -560,9 +573,16 @@ impl Cuda {
                     *sc = (self.alloc(cap)?, self.alloc(cap / 32 * 4)?, cap);
                     self.moved.fetch_add(1, Ordering::Relaxed);
                 }
-                let (xq, xd) = (sc.0, sc.1);
+                let (mut xq, mut xd) = (sc.0, sc.1);
                 drop(sc);
-                self.quantize_once(q, x, cols, xq, xd)?;
+                let y8 = *self.q8_y.lock().unwrap_or_else(|e| e.into_inner());
+                match y8 {
+                    Some((src, n, yq, yd)) if src == x && n == cols => {
+                        xq = yq;
+                        xd = yd;
+                    }
+                    _ => self.quantize_once(q, x, cols, xq, xd)?,
+                }
                 return self.launch_keep(f, (gx, 1), 32 * WARPS, Args::new().p(self.base(w)).p(xq).p(xd).p(y).i(rows as i32).i(cols as i32));
             }
         }
@@ -603,7 +623,8 @@ impl Cuda {
         if sc.2 < n {
             return Ok(false);
         }
-        self.launch(f, (1, 1), 256, Args::new().p(x).p(y).p(w).p(out).p(sc.0).p(sc.1).i(n as i32).f(eps))?;
+        let block = (n.div_ceil(32) * 32).clamp(32, 1024) as u32;
+        self.launch(f, (1, 1), block, Args::new().p(x).p(y).p(w).p(out).p(sc.0).p(sc.1).i(n as i32).f(eps))?;
         *self.q8_src.lock().unwrap_or_else(|e| e.into_inner()) = Some((out, n));
         Ok(true)
     }
@@ -646,6 +667,7 @@ impl Graph for Cuda {
 
     fn write(&self, d: DevF, x: &[f32]) -> Result<(), String> {
         *self.q8_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.q8_y.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.check(unsafe { (self.api.cuMemcpyHtoD_v2)(d, x.as_ptr() as *const c_void, x.len() * 4) }, "copying to the GPU")
     }
 
@@ -684,10 +706,16 @@ impl Graph for Cuda {
         // Generation (a few rows per KV head): the decode kernel, its four warps on different keys.
         let half = self.kv_half(hd);
         let h = if half { "_h" } else { "" };
+        let dec2 = |hdm: usize| self.op(&format!("flash_decode2{h}_{hdm}")).is_ok();
         let fa = Self::flash_hd(hd).filter(|_| hd % 4 == 0).map(|hdm| {
             let decode = nb * group <= 8 && hd % 8 == 0;
             let rows_per_block = if decode { 8 } else { 4 * 4 * 128 / hdm };
-            (if decode { format!("flash_decode{h}_{hdm}") } else { format!("flash_attn{h}_{hdm}") }, rows_per_block, hdm, decode)
+            let name = match (decode, dec2(hdm)) {
+                (true, true) => format!("flash_decode2{h}_{hdm}"),
+                (true, false) => format!("flash_decode{h}_{hdm}"),
+                _ => format!("flash_attn{h}_{hdm}"),
+            };
+            (name, rows_per_block, hdm, decode)
         });
         if half && fa.as_ref().map_or(true, |f| self.op(&f.0).is_err()) {
             return Err(format!("the f16 key/value cache needs flash attention for head size {hd}"));
@@ -723,7 +751,20 @@ impl Graph for Cuda {
                     .i(window as i32)
                     .f(scale)
                     .i(n_split as i32);
-                self.launch(f, (((n_head / group) * n_split) as u32, (nb * group).div_ceil(rows_per_block) as u32), 128, a)?;
+                let grid = (((n_head / group) * n_split) as u32, (nb * group).div_ceil(rows_per_block) as u32);
+                if name.starts_with("flash_decode2") {
+                    // merged in the kernel; for one token also the 8-bit copy of the output for the next product
+                    let q8 = *self.q8.lock().unwrap_or_else(|e| e.into_inner());
+                    let n_out = nb * n_head * hd;
+                    let q8_out = nb == 1 && hd % 32 == 0 && n_out <= q8.2 && self.quantize.is_some() && n_head / group <= 4096;
+                    let a = a.p(self.cnt_dev).p(if q8_out { q8.0 } else { 0 }).p(if q8_out { q8.1 } else { 0 });
+                    self.launch(f, grid, 128, a)?;
+                    if q8_out {
+                        *self.q8_src.lock().unwrap_or_else(|e| e.into_inner()) = Some((out, n_out));
+                    }
+                    return Ok(());
+                }
+                self.launch(f, grid, 128, a)?;
                 if n_split > 1 {
                     let rows = nb * n_head;
                     let a = Args::new().p(scratch).p(out).i(rows as i32).i(hd as i32).i(n_split as i32).i(hdm as i32 + 2);
@@ -832,7 +873,7 @@ impl Graph for Cuda {
             && Self::flash_hd(hd).is_some()
             && self.op("qkv_post_h").is_ok()
             && v("flash_attn_h")
-            && v("flash_decode_h")
+            && (v("flash_decode2_h") || v("flash_decode_h"))
             && std::env::var_os("TESSERA_CUDA_NO_FUSE").is_none()
             && std::env::var_os("TESSERA_KV_F32").is_none()
     }
@@ -880,6 +921,24 @@ impl Graph for Cuda {
             return Ok(false);
         }
         self.quantize_once(q, x, cols, sc.0, sc.1)?;
+        // the variant that also leaves the 8-bit copy of y for the down product: 32 rows per block; it writes the
+        // copy into the second half of the scratch (the first half still holds x's)
+        let half = sc.2 / 2;
+        let name = match gate.1 {
+            GgmlType::Q8_0 => "mvq_glu_q8_q8_0",
+            GgmlType::Q4_0 => "mvq_glu_q8_q4_0",
+            GgmlType::Q4K => "mvq_glu_q8_q4_k",
+            _ => "mvq_glu_q8_q6_k",
+        };
+        if let Ok(f8) = self.op(name) {
+            if rows % 32 == 0 && rows <= half && cols <= half {
+                let (yq, yd) = (sc.0 + half as u64, sc.1 + (half / 32 * 4) as u64);
+                let a = Args::new().p(self.base(gate.0)).p(self.base(up.0)).p(sc.0).p(sc.1).p(y).p(yq).p(yd).i(rows as i32).i(cols as i32).i(gelu as i32);
+                self.launch(f8, ((rows / 32) as u32, 1), 256, a)?;
+                *self.q8_y.lock().unwrap_or_else(|e| e.into_inner()) = Some((y, rows, yq, yd));
+                return Ok(true);
+            }
+        }
         const WARPS: u32 = 4;
         let a = Args::new().p(self.base(gate.0)).p(self.base(up.0)).p(sc.0).p(sc.1).p(y).i(rows as i32).i(cols as i32).i(gelu as i32);
         self.launch(f, ((rows as u32).div_ceil(WARPS), 1), 32 * WARPS, a)?;

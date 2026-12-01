@@ -1028,7 +1028,7 @@ extern "C" __global__ void moe_combine(const float* y, const float* wts, float* 
 template <int HD, class KV>
 __device__ __forceinline__ void flash_decode_body(float* qs, float* mrg, const float* q, const KV* kc, const KV* vc, float* out,
                                                   float* part, int nb, int n_head, int group, int hd, int kv_dim, int pos0,
-                                                  int window, float scale, int n_split) {
+                                                  int window, float scale, int n_split, int* cnt, signed char* oq, float* od) {
     constexpr int C = HD / 32;  // value dims per lane
     const int n_kv = n_head / group;
     const int kh = blockIdx.x % n_kv, split = blockIdx.x / n_kv;
@@ -1063,6 +1063,7 @@ __device__ __forceinline__ void flash_decode_body(float* qs, float* mrg, const f
             float a[DEC_ROWS];
 #pragma unroll
             for (int r = 0; r < DEC_ROWS; ++r) a[r] = 0.f;
+#pragma unroll 4
             for (int d = 0; d < hd; d += 8) {
                 float kv[8];
                 KVT<KV>::ld8(kr + d, kv);
@@ -1104,16 +1105,24 @@ __device__ __forceinline__ void flash_decode_body(float* qs, float* mrg, const f
                 }
             }
         }
-        for (int k = 0; k < nk; ++k) {
-            float v[C];
-            if (d0 < hd) KVT<KV>::template ldc<C>(vc + (size_t)(t0 + k) * kv_dim + (size_t)kh * hd + d0, v);
+        // values, eight keys' rows loaded together so their reads overlap
+        for (int k8 = 0; k8 < nk; k8 += 8) {
+            float v[8][C];
 #pragma unroll
-            for (int r = 0; r < DEC_ROWS; ++r) {
-                if (r < rows) {
-                    const float pk = __shfl_sync(0xffffffff, p[r], k);
-                    if (d0 < hd) {
+            for (int kk = 0; kk < 8; ++kk)
+                if (k8 + kk < nk && d0 < hd) KVT<KV>::template ldc<C>(vc + (size_t)(t0 + k8 + kk) * kv_dim + (size_t)kh * hd + d0, v[kk]);
 #pragma unroll
-                        for (int j = 0; j < C; ++j) acc[r][j] += pk * v[j];
+            for (int kk = 0; kk < 8; ++kk) {
+                if (k8 + kk < nk) {
+#pragma unroll
+                    for (int r = 0; r < DEC_ROWS; ++r) {
+                        if (r < rows) {
+                            const float pk = __shfl_sync(0xffffffff, p[r], k8 + kk);
+                            if (d0 < hd) {
+#pragma unroll
+                                for (int j = 0; j < C; ++j) acc[r][j] += pk * v[kk][j];
+                            }
+                        }
                     }
                 }
             }
@@ -1134,8 +1143,11 @@ __device__ __forceinline__ void flash_decode_body(float* qs, float* mrg, const f
         }
     }
     __syncthreads();
-    for (int e = threadIdx.x; e < rows * hd; e += blockDim.x) {
-        const int r = e / hd, d = e - r * hd;
+    // whole warps step together (hd % 32 == 0 when oq is set), so a warp's 32 values share one 8-bit scale
+    for (int base = 0; base < rows * hd; base += blockDim.x) {
+        const int e = base + threadIdx.x;
+        const bool ok = e < rows * hd;
+        const int r = ok ? e / hd : 0, d = ok ? e - r * hd : 0;
         float mx = -1e30f;
         for (int w = 0; w < 4; ++w) mx = fmaxf(mx, mrg[((size_t)w * DEC_ROWS + r) * stride + HD]);
         float o = 0.f, sum = 0.f;
@@ -1148,8 +1160,18 @@ __device__ __forceinline__ void flash_decode_body(float* qs, float* mrg, const f
         const int b = r / group, h = kh * group + r % group;
         const size_t row = (size_t)b * n_head + h;
         if (n_split == 1) {
-            out[row * hd + d] = sum > 0.f ? o / sum : 0.f;
-        } else {
+            const float v = sum > 0.f ? o / sum : 0.f;
+            if (oq) {
+                float a = ok ? fabsf(v) : 0.f;
+                for (int o2 = 16; o2 > 0; o2 >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o2));
+                const float dq = a / 127.f;
+                if (ok) {
+                    oq[row * hd + d] = (signed char)(dq == 0.f ? 0 : __float2int_rn(v / dq));
+                    if ((threadIdx.x & 31) == 0) od[(row * hd + d) >> 5] = dq;
+                }
+            }
+            if (ok) out[row * hd + d] = v;
+        } else if (ok) {
             float* pr = part + (row * n_split + split) * (HD + 2);
             pr[d] = o;
             if (d == 0) {
@@ -1158,23 +1180,60 @@ __device__ __forceinline__ void flash_decode_body(float* qs, float* mrg, const f
             }
         }
     }
+    if (n_split == 1 || !cnt) return;
+    // the last block of this KV head to finish merges every split (no separate launch)
+    __shared__ int last;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(&cnt[kh], 1) == n_split - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    for (int base = 0; base < rows * hd; base += blockDim.x) {
+        const int e = base + threadIdx.x;
+        const bool ok = e < rows * hd;
+        const int r = ok ? e / hd : 0, d = ok ? e - r * hd : 0;
+        const int b = r / group, h = kh * group + r % group;
+        const size_t row = (size_t)b * n_head + h;
+        const volatile float* p = part + row * n_split * (HD + 2);
+        float mx = -1e30f;
+        for (int s2 = 0; s2 < n_split; ++s2) mx = fmaxf(mx, p[s2 * (HD + 2) + HD]);
+        float o = 0.f, sum = 0.f;
+        for (int s2 = 0; s2 < n_split; ++s2) {
+            const float f = __expf(p[s2 * (HD + 2) + HD] - mx);
+            o += p[s2 * (HD + 2) + d] * f;
+            sum += p[s2 * (HD + 2) + HD + 1] * f;
+        }
+        const float v = sum > 0.f ? o / sum : 0.f;
+        if (oq) {
+            float a = ok ? fabsf(v) : 0.f;
+            for (int o2 = 16; o2 > 0; o2 >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o2));
+            const float dq = a / 127.f;
+            if (ok) {
+                oq[row * hd + d] = (signed char)(dq == 0.f ? 0 : __float2int_rn(v / dq));
+                if ((threadIdx.x & 31) == 0) od[(row * hd + d) >> 5] = dq;
+            }
+        }
+        if (ok) out[row * hd + d] = v;
+    }
+    if (threadIdx.x == 0) cnt[kh] = 0;
 }
 
 #define FLASH_DEC(HD, NAME, KV)                                                                                          \
     extern "C" __global__ void __launch_bounds__(128) NAME(                                                             \
         const float* q, const KV* kc, const KV* vc, float* out, float* part, int nb, int n_head, int group, int hd,      \
-        int kv_dim, int pos0, const int* pp, int window, float scale, int n_split) {                                    \
+        int kv_dim, int pos0, const int* pp, int window, float scale, int n_split, int* cnt, signed char* oq, float* od) { \
         __shared__ __align__(16) float qs[DEC_ROWS * HD];                                                               \
         __shared__ float mrg[4 * DEC_ROWS * (HD + 2)];                                                                  \
         flash_decode_body<HD, KV>(qs, mrg, q, kc, vc, out, part, nb, n_head, group, hd, kv_dim, pp ? *pp : pos0, window, \
-                                  scale, n_split);                                                                      \
+                                  scale, n_split, cnt, oq, od);                                                         \
     }
-FLASH_DEC(64, flash_decode_64, float)
-FLASH_DEC(128, flash_decode_128, float)
-FLASH_DEC(256, flash_decode_256, float)
-FLASH_DEC(64, flash_decode_h_64, __half)
-FLASH_DEC(128, flash_decode_h_128, __half)
-FLASH_DEC(256, flash_decode_h_256, __half)
+FLASH_DEC(64, flash_decode2_64, float)
+FLASH_DEC(128, flash_decode2_128, float)
+FLASH_DEC(256, flash_decode2_256, float)
+FLASH_DEC(64, flash_decode2_h_64, __half)
+FLASH_DEC(128, flash_decode2_h_128, __half)
+FLASH_DEC(256, flash_decode2_h_256, __half)
 
 // ---- fewer launches per generated token ----
 
@@ -1182,7 +1241,7 @@ FLASH_DEC(256, flash_decode_h_256, __half)
 // dp4a products that follow (xq, xd as quantize_q8 makes them). One row, one block of 256 threads; n % 32 == 0.
 extern "C" __global__ void rms_norm_q8(float* x, const float* y, const float* w, float* out, signed char* xq, float* xd, int n,
                                        float eps) {
-    __shared__ float red[256];
+    __shared__ float red[32];
     float s = 0.f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         float v = x[i];
@@ -1192,14 +1251,17 @@ extern "C" __global__ void rms_norm_q8(float* x, const float* y, const float* w,
         }
         s += v * v;
     }
-    red[threadIdx.x] = s;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
+    if (lane == 0) red[warp] = s;
     __syncthreads();
-    for (int k = blockDim.x / 2; k > 0; k >>= 1) {
-        if (threadIdx.x < k) red[threadIdx.x] += red[threadIdx.x + k];
-        __syncthreads();
+    if (warp == 0) {
+        float t = lane < nw ? red[lane] : 0.f;
+        for (int o = 16; o > 0; o >>= 1) t += __shfl_xor_sync(0xffffffff, t, o);
+        if (lane == 0) red[0] = t;
     }
+    __syncthreads();
     const float scale = rsqrtf(red[0] / n + eps);
-    const int lane = threadIdx.x & 31;
     // whole warps step together so each 32-value group is one warp (for its max)
     for (int base = 0; base < n; base += blockDim.x) {
         const int i = base + threadIdx.x;
@@ -1245,3 +1307,34 @@ extern "C" __global__ void mvq3(const u8* w0, const u8* w1, const u8* w2, int t0
     const float v = dot_any(t, w, row, xq, xd, cols, lane);
     if (lane == 0) y[row] = v;
 }
+
+// gate+up+GLU for one token that also writes the 8-bit copy of its output for the down product: one block (8 warps)
+// makes 32 consecutive rows, so their 8-bit scale is found in the block. rows % 32 == 0.
+#define MVQ_GLU_Q8(name, TS, QK)                                                                                          \
+    extern "C" __global__ void __launch_bounds__(256) mvq_glu_q8_##name(const u8* wg, const u8* wu, const signed char* xq, \
+                                                                       const float* xd, float* y, signed char* yq,        \
+                                                                       float* yd, int rows, int cols, int gelu) {         \
+        __shared__ float vals[32];                                                                                        \
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nblk = cols / QK;                                    \
+        for (int k = 0; k < 4; ++k) {                                                                                     \
+            const int i = warp * 4 + k, row = blockIdx.x * 32 + i;                                                       \
+            const float g = dot_##name(wg + (size_t)row * nblk * TS, xq, xd, nblk, lane);                                \
+            const float u = dot_##name(wu + (size_t)row * nblk * TS, xq, xd, nblk, lane);                                \
+            if (lane == 0) vals[i] = act(g, gelu) * u;                                                                    \
+        }                                                                                                                 \
+        __syncthreads();                                                                                                  \
+        if (warp == 0) {                                                                                                  \
+            const float v = vals[lane];                                                                                   \
+            float a = fabsf(v);                                                                                           \
+            for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));                             \
+            const float d = a / 127.f;                                                                                    \
+            const int row = blockIdx.x * 32 + lane;                                                                       \
+            y[row] = v;                                                                                                   \
+            yq[row] = (signed char)(d == 0.f ? 0 : __float2int_rn(v / d));                                                \
+            if (lane == 0) yd[blockIdx.x] = d;                                                                            \
+        }                                                                                                                 \
+    }
+MVQ_GLU_Q8(q8_0, 34, 32)
+MVQ_GLU_Q8(q4_0, 18, 32)
+MVQ_GLU_Q8(q4_k, 144, 256)
+MVQ_GLU_Q8(q6_k, 210, 256)
