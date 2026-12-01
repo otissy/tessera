@@ -39,6 +39,17 @@ We pool devices into one engine: PC + laptop + server (+ phone later) run one mo
   background servers as freely.
 Build after step 5 (it reuses the CPU/GPU/SSD placement planner: a remote device is just another tier).
 
+## Status (2026-12-01, end of day 1)
+Done: GGUF (all versions/types), tokenizers, CPU engine (AVX2 int8 kernels, pool, batching, tune), archs llama /
+qwen2 / qwen3 / qwen3moe / gemma3 (CI parity with llama.cpp on 5 models), CUDA (whole pass, dp4a, CUDA Graphs,
+tensor-core prompts, attention2, GPU/CPU layer split), Vulkan (matrix path + whole pass via device addresses,
+lavapipe-tested).
+RTX 3050 laptop, Qwen3-0.6B Q4_K_M: generate 104-109 tok/s (llama.cpp 149-158), prompt 1,287 tok/s (7,330).
+CPU (8 threads): generate ~25 tok/s (llama.cpp ~28), prompt ~56 (416).
+Next, in order: flash-decoding attention; MoE layers on the GPU; Vulkan kernel speed (subgroups, integer dot);
+CPU prompt speed (tiled GEMM); more architectures (phi3, gemma2, gpt-oss, deepseek2, glm4, granite, olmo2...);
+then the API server (step 3).
+
 ## GPU (user 2026-12-01: CUDA and Vulkan both at once)
 - One backend interface; weights uploaded once in their GGUF block layout; layers that don't fit in VRAM stay on
   the CPU (Strata-style split, chosen automatically from free VRAM; later re-balanced under load).
