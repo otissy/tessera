@@ -60,7 +60,6 @@ tried on a real MoE file), GPU profiler (TESSERA_CUDA_PROFILE=1), host timing la
 RTX 3050, Qwen3-0.6B Q4_K_M after a 512 prompt: generate 120-126 tok/s (llama.cpp 149 after a prompt, 177 from empty),
 prompt 1,900 tok/s (llama.cpp 8,749). Host time per token is ~1%: the rest is GPU kernels.
 CPU (8 threads): prompt 57 tok/s (llama.cpp 429), generate 22-30 (40). Norms/quantising of a batch now threaded.
-Progress page: https://claude.ai/artifact/BRx74kdqz92fx6HPSybToW
 Next: measure the f16 cache + decode kernel + fusions; prompt attention and GEMM on tensor cores (mma); CPU GEMM
 with register blocking (or repacked rows like llama.cpp's Q4_K 8x8); hybrid MoE (attention on GPU, experts on CPU)
 for MoE models bigger than VRAM; Vulkan speed; API server.
