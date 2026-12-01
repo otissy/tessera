@@ -494,6 +494,31 @@ __device__ __forceinline__ float dot_q4_k(const u8* r, const signed char* xq, co
 }
 MVQ(q4_k, 144, 256)
 
+// Q5_K: as Q4_K plus the fifth bit of each value from qh (bit 2g of byte j for the low nibbles of group g, bit 2g+1
+// for the high ones)
+__device__ __forceinline__ float dot_q5_k(const u8* r, const signed char* xq, const float* xd, int nblk, int lane) {
+    float s = 0.f;
+    const int g = lane >> 3, p = 4 * (lane & 7);  // 64-value group, position inside 32
+    for (int i = 0; i < nblk; ++i) {
+        const u8* b = r + (size_t)i * 176;
+        int q = *(const int*)(b + 48 + 32 * g + p);
+        int h = *(const int*)(b + 16 + p);
+        int lo = (q & 0x0f0f0f0f) | (((h >> (2 * g)) & 0x01010101) << 4);
+        int hi = ((q >> 4) & 0x0f0f0f0f) | (((h >> (2 * g + 1)) & 0x01010101) << 4);
+        int sc0, m0, sc1, m1;
+        scale_min_k4(2 * g, b + 4, sc0, m0);
+        scale_min_k4(2 * g + 1, b + 4, sc1, m1);
+        const int e0 = 256 * i + 64 * g + p, e1 = e0 + 32;
+        int a0 = ld32(xq + e0), a1 = ld32(xq + e1);
+        float d0 = xd[e0 >> 5], d1 = xd[e1 >> 5];
+        float d = h2f(b, 0), dmin = h2f(b, 2);
+        s += d * (sc0 * d0 * (float)__dp4a(lo, a0, 0) + sc1 * d1 * (float)__dp4a(hi, a1, 0))
+           - dmin * (m0 * d0 * (float)__dp4a(0x01010101, a0, 0) + m1 * d1 * (float)__dp4a(0x01010101, a1, 0));
+    }
+    return warp_sum(s);
+}
+MVQ(q5_k, 176, 256)
+
 // Q6_K: one superblock per warp step; lanes 0-15 the first 128 values, 16-31 the second
 __device__ __forceinline__ float dot_q6_k(const u8* r, const signed char* xq, const float* xd, int nblk, int lane) {
     float s = 0.f;
@@ -1007,6 +1032,7 @@ KERNEL_ID(iq4_xs, IQ4_XS)
 MVQ_ID(q8_0, 34, 32)
 MVQ_ID(q4_0, 18, 32)
 MVQ_ID(q4_k, 144, 256)
+MVQ_ID(q5_k, 176, 256)
 MVQ_ID(q6_k, 210, 256)
 
 // out[b] = sum over the token's k slots of wts * y[slot]
@@ -1279,12 +1305,13 @@ extern "C" __global__ void rms_norm_q8(float* x, const float* y, const float* w,
 }
 
 // q, k and v (or any up to three matrices on the same input) in one launch, dp4a: rows 0..r0-1 are matrix 0, the
-// next r1 matrix 1, the next r2 matrix 2. t*: ggml type ids (8 Q8_0, 2 Q4_0, 12 Q4_K, 14 Q6_K).
+// next r1 matrix 1, the next r2 matrix 2. t*: ggml type ids (8 Q8_0, 2 Q4_0, 12 Q4_K, 13 Q5_K, 14 Q6_K).
 __device__ __forceinline__ float dot_any(int t, const u8* w, int row, const signed char* xq, const float* xd, int cols, int lane) {
     switch (t) {
         case 8: return dot_q8_0(w + (size_t)row * (cols / 32) * 34, xq, xd, cols / 32, lane);
         case 2: return dot_q4_0(w + (size_t)row * (cols / 32) * 18, xq, xd, cols / 32, lane);
         case 12: return dot_q4_k(w + (size_t)row * (cols / 256) * 144, xq, xd, cols / 256, lane);
+        case 13: return dot_q5_k(w + (size_t)row * (cols / 256) * 176, xq, xd, cols / 256, lane);
         default: return dot_q6_k(w + (size_t)row * (cols / 256) * 210, xq, xd, cols / 256, lane);
     }
 }
@@ -1337,6 +1364,7 @@ extern "C" __global__ void mvq3(const u8* w0, const u8* w1, const u8* w2, int t0
 MVQ_GLU_Q8(q8_0, 34, 32)
 MVQ_GLU_Q8(q4_0, 18, 32)
 MVQ_GLU_Q8(q4_k, 144, 256)
+MVQ_GLU_Q8(q5_k, 176, 256)
 MVQ_GLU_Q8(q6_k, 210, 256)
 
 // ---- gated delta-net layers (Qwen 3.5) ----

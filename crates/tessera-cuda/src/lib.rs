@@ -304,7 +304,7 @@ impl Cuda {
             let mut dp4a = Vec::new();
             let mut dp4a_glu = Vec::new();
             if quantize.is_some() {
-                for (ty, k) in [(GgmlType::Q8_0, "q8_0"), (GgmlType::Q4_0, "q4_0"), (GgmlType::Q4K, "q4_k"), (GgmlType::Q6K, "q6_k")] {
+                for (ty, k) in [(GgmlType::Q8_0, "q8_0"), (GgmlType::Q4_0, "q4_0"), (GgmlType::Q4K, "q4_k"), (GgmlType::Q5K, "q5_k"), (GgmlType::Q6K, "q6_k")] {
                     if let Some(f) = get(&format!("mvq_{k}")) {
                         dp4a.push((ty, f));
                     }
@@ -399,7 +399,7 @@ impl Cuda {
                 "flash_attn_h_64", "flash_attn_h_128", "flash_attn_h_256", "flash_decode_64", "flash_decode_128", "flash_decode_256",
                 "flash_decode_h_64", "flash_decode_h_128", "flash_decode_h_256", "rms_norm_q8", "mvq3", "flash_decode2_64",
                 "flash_decode2_128", "flash_decode2_256", "flash_decode2_h_64", "flash_decode2_h_128", "flash_decode2_h_256",
-                "mvq_glu_q8_q8_0", "mvq_glu_q8_q4_0", "mvq_glu_q8_q4_k", "mvq_glu_q8_q6_k", "gdn_conv", "gdn_rec_64", "gdn_rec_128",
+                "mvq_glu_q8_q8_0", "mvq_glu_q8_q4_0", "mvq_glu_q8_q4_k", "mvq_glu_q8_q5_k", "mvq_glu_q8_q6_k", "gdn_conv", "gdn_rec_64", "gdn_rec_128",
                 "gdn_rec_256", "gdn_norm", "split_gate", "mul_sigmoid",
             ] {
                 let mut f = std::ptr::null_mut();
@@ -994,6 +994,7 @@ impl Graph for Cuda {
             GgmlType::Q8_0 => Some((8, 32)),
             GgmlType::Q4_0 => Some((2, 32)),
             GgmlType::Q4K => Some((12, 256)),
+            GgmlType::Q5K => Some((13, 256)),
             GgmlType::Q6K => Some((14, 256)),
             _ => None,
         };
@@ -1096,6 +1097,7 @@ impl Graph for Cuda {
             GgmlType::Q8_0 => "mvq_glu_q8_q8_0",
             GgmlType::Q4_0 => "mvq_glu_q8_q4_0",
             GgmlType::Q4K => "mvq_glu_q8_q4_k",
+            GgmlType::Q5K => "mvq_glu_q8_q5_k",
             _ => "mvq_glu_q8_q6_k",
         };
         if let Ok(f8) = self.op(name) {
