@@ -32,9 +32,11 @@ pub enum Arch {
     SmolLM3,
     /// Qwen 3.5: gated delta-net (linear attention) layers with a full-attention layer every 4th
     Qwen35,
+    /// Qwen 3.5 / 3.6 MoE: the same layers, experts plus a gated shared expert
+    Qwen35Moe,
 }
 
-pub const SUPPORTED: &str = "llama (incl. Mixtral-style MoE), qwen2, qwen3, qwen3moe, qwen35, gemma2, gemma3, phi3, granite, olmo2, smollm3";
+pub const SUPPORTED: &str = "llama (incl. Mixtral-style MoE), qwen2, qwen3, qwen3moe, qwen35, qwen35moe, gemma2, gemma3, phi3, granite, olmo2, smollm3";
 
 impl Arch {
     fn from_name(s: &str) -> Option<Arch> {
@@ -50,6 +52,7 @@ impl Arch {
             "olmo2" => Arch::Olmo2,
             "smollm3" => Arch::SmolLM3,
             "qwen35" => Arch::Qwen35,
+            "qwen35moe" => Arch::Qwen35Moe,
             _ => return None,
         })
     }
@@ -139,7 +142,16 @@ impl TRef {
 
 enum Ffn {
     Dense { gate: TRef, up: TRef, down: TRef },
-    Moe { router: TRef, gate: TRef, up: TRef, down: TRef },
+    Moe { router: TRef, gate: TRef, up: TRef, down: TRef, shared: Option<Box<Shared>> },
+}
+
+/// A shared expert that every token goes through, weighted by sigmoid(gate . x) (Qwen 2 / 3.5 MoE).
+struct Shared {
+    gate: TRef,
+    up: TRef,
+    down: TRef,
+    /// one weight per embedding value
+    gate_inp: Vec<f32>,
 }
 
 struct Layer {
@@ -326,7 +338,7 @@ impl Model {
             rope_base_swa: f("rope.freq_base_swa").unwrap_or(if arch == Arch::Gemma3 { 10000.0 } else { f("rope.freq_base").unwrap_or(10000.0) }),
             rope_pos_scale,
             rope_mscale: f("rope.scaling.attn_factor").unwrap_or(1.0),
-            ssm: if arch == Arch::Qwen35 {
+            ssm: if matches!(arch, Arch::Qwen35 | Arch::Qwen35Moe) {
                 Some(Ssm {
                     d_conv: need("ssm.conv_kernel")?,
                     d_inner: need("ssm.inner_size")?,
@@ -374,7 +386,16 @@ impl Model {
                 if router.rows != n_expert || router.cols != n_embd || gate.cols != n_embd || up.rows != gate.rows || down.rows != n_embd * n_expert || down.cols != ff {
                     return Err(format!("layer {i}: expert tensors have unexpected shapes"));
                 }
-                Ffn::Moe { router, gate, up, down }
+                let shared = if gguf.tensor(&t("ffn_up_shexp.weight")).is_some() {
+                    let (sg, su, sd) = (m.tref(&t("ffn_gate_shexp.weight"))?, m.tref(&t("ffn_up_shexp.weight"))?, m.tref(&t("ffn_down_shexp.weight"))?);
+                    if sg.cols != n_embd || su.rows != sg.rows || sd.rows != n_embd || sd.cols != sg.rows {
+                        return Err(format!("layer {i}: shared expert tensors have unexpected shapes"));
+                    }
+                    Some(Box::new(Shared { gate: sg, up: su, down: sd, gate_inp: m.vec(&t("ffn_gate_inp_shexp.weight"), n_embd)? }))
+                } else {
+                    None
+                };
+                Ffn::Moe { router, gate, up, down, shared }
             } else {
                 let (gate, up, down) = if gguf.tensor(&t("ffn_gate.weight")).is_some() {
                     (m.tref(&t("ffn_gate.weight"))?, m.tref(&t("ffn_up.weight"))?, m.tref(&t("ffn_down.weight"))?)
@@ -393,7 +414,7 @@ impl Model {
                 }
                 Ffn::Dense { gate, up, down }
             };
-            let gate_q = arch == Arch::Qwen35;
+            let gate_q = matches!(arch, Arch::Qwen35 | Arch::Qwen35Moe);
             let gdn = if recurrent[i] {
                 let ss = hp.ssm.expect("ssm sizes");
                 let (conv_dim, nv) = (ss.conv_dim(), ss.dt_rank);
@@ -437,7 +458,7 @@ impl Model {
             };
             let attn_norm = m.opt_vec(&t("attn_norm.weight"), n_embd)?;
             // Qwen 3.5 names its pre-FFN norm post_attention_norm
-            let post_is_ffn_norm = arch == Arch::Qwen35;
+            let post_is_ffn_norm = matches!(arch, Arch::Qwen35 | Arch::Qwen35Moe);
             let ffn_norm = if post_is_ffn_norm { m.opt_vec(&t("post_attention_norm.weight"), n_embd)? } else { m.opt_vec(&t("ffn_norm.weight"), n_embd)? };
             if arch != Arch::Olmo2 && (attn_norm.is_none() || ffn_norm.is_none()) {
                 return Err(format!("layer {i} has no attn_norm / ffn_norm"));
@@ -553,7 +574,12 @@ impl Model {
             };
             match &mut layer.ffn {
                 Ffn::Dense { gate, up, down } => ts.extend([gate, up, down]),
-                Ffn::Moe { router, gate, up, down } => ts.extend([router, gate, up, down]),
+                Ffn::Moe { router, gate, up, down, shared } => {
+                    ts.extend([router, gate, up, down]);
+                    if let Some(sh) = shared {
+                        ts.extend([&mut sh.gate, &mut sh.up, &mut sh.down]);
+                    }
+                }
             }
             let need: u64 = ts.iter().map(|t| t.len as u64).sum();
             if need > free || !ts.iter().all(|t| fits(t, free)) {
@@ -577,7 +603,7 @@ impl Model {
         let mixer_ok = |l: &Layer| (l.gdn.is_none() && !l.gate_q) || g.graph().is_some_and(|gr| gr.gdn_ok(if l.gdn.is_some() { gdn_d } else { 64 }));
         let ffn_ok = |f: &Ffn| match f {
             Ffn::Dense { .. } => true,
-            Ffn::Moe { router, gate, up, down } => g.graph().is_some_and(|gr| gr.moe_ok(router.ty, gate.ty, up.ty, down.ty)),
+            Ffn::Moe { router, gate, up, down, shared } => shared.is_none() && g.graph().is_some_and(|gr| gr.moe_ok(router.ty, gate.ty, up.ty, down.ty)),
         };
         let graph_n = if plain {
             self.layers[..self.gpu_layers].iter().take_while(|l| ffn_ok(&l.ffn) && mixer_ok(l) && l.attn_norm.is_some() && l.ffn_norm.is_some() && l.bo.is_none()).count()
@@ -1140,7 +1166,7 @@ impl<'m> Session<'m> {
                     }
                     mm(*down, s.g, s.o)?;
                 }
-                Ffn::Moe { router, gate, up, down } => {
+                Ffn::Moe { router, gate, up, down, .. } => {
                     let b = s.moe.as_ref().ok_or("no expert buffers")?;
                     gr.moe(&MoePass {
                         router: dev(router),
@@ -1362,8 +1388,21 @@ impl<'m> Session<'m> {
                     self.ffn(*gate, *up, *down, &refs, &mut o)?;
                     clock.lap("matmul ffn");
                 }
-                Ffn::Moe { router, gate, up, down } => {
+                Ffn::Moe { router, gate, up, down, shared } => {
                     self.moe(*router, *gate, *up, *down, &acts, &mut o)?;
+                    if let Some(sh) = shared {
+                        // shared expert, weighted by sigmoid(gate_inp . x) per token
+                        let refs: Vec<&Act> = acts.iter().collect();
+                        let mut ys = vec![0f32; nb * ne];
+                        self.ffn(sh.gate, sh.up, sh.down, &refs, &mut ys)?;
+                        for (b, (or, yr)) in o.chunks_exact_mut(ne).zip(ys.chunks_exact(ne)).enumerate() {
+                            let gx: f32 = acts[b].f.iter().zip(&sh.gate_inp).map(|(a, w)| a * w).sum();
+                            let gs = 1.0 / (1.0 + (-gx).exp());
+                            for (ov, yv) in or.iter_mut().zip(yr) {
+                                *ov += gs * yv;
+                            }
+                        }
+                    }
                     clock.lap("moe ffn");
                 }
             }
