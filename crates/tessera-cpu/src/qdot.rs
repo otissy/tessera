@@ -197,7 +197,7 @@ pub fn rows_dot(kind: Kind, row: &[u8], acts: &[&Act], out: &mut [f32]) {
 }
 
 /// Most activations one `rows_dot` call takes.
-pub const MAX_N: usize = 4;
+pub const MAX_N: usize = 8;
 
 #[cfg(target_arch = "x86_64")]
 fn has_avx2() -> bool {

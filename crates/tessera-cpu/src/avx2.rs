@@ -1,5 +1,5 @@
 //! Hand-written AVX2 kernels for the most used formats: Q4_0, Q8_0, Q4_K, Q5_K, Q6_K (Q4_K_M / Q5_K_M / Q8_0
-//! models are almost entirely these). Each takes one weight row and up to 4 activations, so the weights are
+//! models are almost entirely these). Each takes one weight row and up to 8 activations, so the weights are
 //! unpacked once and used for every activation (prompt processing). Same arithmetic as the portable kernels:
 //! integer dot products per block, scaled to f32 per block.
 #![cfg(target_arch = "x86_64")]
@@ -7,7 +7,7 @@
 use crate::qdot::{Act, Kind};
 use std::arch::x86_64::*;
 
-pub const MAX_N: usize = 4;
+pub const MAX_N: usize = 8;
 
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
@@ -63,7 +63,11 @@ pub unsafe fn rows_dot(kind: Kind, row: &[u8], acts: &[&Act], out: &mut [f32]) {
                 1 => $f::<1>(row, acts, out),
                 2 => $f::<2>(row, acts, out),
                 3 => $f::<3>(row, acts, out),
-                _ => $f::<4>(row, acts, out),
+                4 => $f::<4>(row, acts, out),
+                5 => $f::<5>(row, acts, out),
+                6 => $f::<6>(row, acts, out),
+                7 => $f::<7>(row, acts, out),
+                _ => $f::<8>(row, acts, out),
             }
         };
     }
