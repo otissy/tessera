@@ -537,3 +537,22 @@ GEMM_Q(q5_k, GQ5_K)
 GEMM_Q(q6_k, GQ6_K)
 GEMM_Q(f16, GF16)
 GEMM_Q(f32, GF32)
+
+// Unpack W to f16 with 16 values per thread (one scale decode, two 16-byte stores): out[row * cols + e].
+template <class T>
+__device__ __forceinline__ void deq16_body(const u8* w, __half* out, int rows, int cols) {
+    const int e0 = (blockIdx.x * blockDim.x + threadIdx.x) * 16, row = blockIdx.y;
+    if (e0 >= cols || row >= rows) return;
+    __align__(16) __half v[16];
+    T::deq16(w + (size_t)row * ((size_t)(cols / T::QK) * T::TS), e0, v);
+    uint4* o = (uint4*)(out + (size_t)row * cols + e0);
+    o[0] = *(const uint4*)v;
+    o[1] = *(const uint4*)(v + 8);
+}
+#define DEQ16(name, T)                                                                                                   \
+    extern "C" __global__ void deq16_##name(const u8* w, __half* out, int rows, int cols) { deq16_body<T>(w, out, rows, cols); }
+DEQ16(q8_0, GQ8_0)
+DEQ16(q4_0, GQ4_0)
+DEQ16(q4_k, GQ4_K)
+DEQ16(q5_k, GQ5_K)
+DEQ16(q6_k, GQ6_K)

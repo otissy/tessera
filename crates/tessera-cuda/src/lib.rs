@@ -184,6 +184,8 @@ pub struct Cuda {
     flash_tc: Vec<(usize, CuFunction)>,
     /// tensor-core GEMM straight from the quantised weights (no unpack pass), per format
     gemm_q: Vec<(GgmlType, CuFunction)>,
+    /// unpack to f16, 16 values per thread
+    deq16: Vec<(GgmlType, CuFunction)>,
     f16s: Mutex<(u64, usize, u64, usize)>,
     ops: Vec<(&'static str, CuFunction)>,
     name: String,
@@ -311,6 +313,7 @@ impl Cuda {
             let (mut deq, mut to_f16, mut gemm, mut gemm_t) = (Vec::new(), None, None, None);
             let mut flash_tc = Vec::new();
             let mut gemm_q = Vec::new();
+            let mut deq16 = Vec::new();
             if !GEMM_PTX.trim().is_empty() && std::env::var_os("TESSERA_CUDA_NO_TC").is_none() {
                 let src = std::ffi::CString::new(GEMM_PTX).map_err(|_| "PTX contains a zero byte")?;
                 let mut gm = std::ptr::null_mut();
@@ -341,6 +344,11 @@ impl Cuda {
                             if let Some(f) = g2(&format!("gemm_q_{k}")) {
                                 gemm_q.push((ty, f));
                             }
+                        }
+                    }
+                    for (ty, k) in [(GgmlType::Q8_0, "q8_0"), (GgmlType::Q4_0, "q4_0"), (GgmlType::Q4K, "q4_k"), (GgmlType::Q5K, "q5_k"), (GgmlType::Q6K, "q6_k")] {
+                        if let Some(f) = g2(&format!("deq16_{k}")) {
+                            deq16.push((ty, f));
                         }
                     }
                     if std::env::var_os("TESSERA_CUDA_NO_FLASH_TC").is_none() {
@@ -405,6 +413,9 @@ impl Cuda {
                 names.push((*f, format!("experts dp4a gate+up+glu {ty}")));
             }
             kind(&deq, "unpack ", &mut names);
+            for (ty, f) in &deq16 {
+                names.push((*f, format!("unpack {ty} (16 per thread)")));
+            }
             for (ty, f) in &gemm_q {
                 names.push((*f, format!("gemm from {ty} (tensor cores)")));
             }
@@ -462,6 +473,7 @@ impl Cuda {
                 gemm_t,
                 flash_tc,
                 gemm_q,
+                deq16,
                 f16s: Mutex::new((0, 0, 0, 0)),
                 ops,
                 name,
@@ -597,7 +609,10 @@ impl Cuda {
                 }
                 let (wf, xf) = (sc.0, sc.2);
                 drop(sc);
-                self.launch(dq, ((cols as u32).div_ceil(256), rows as u32), 256, Args::new().p(self.base(w)).p(wf).i(rows as i32).i(cols as i32))?;
+                match self.deq16.iter().find(|(t, _)| *t == ty).map(|(_, f)| *f).filter(|_| cols % 32 == 0) {
+                    Some(d16) => self.launch(d16, ((cols as u32 / 16).div_ceil(256), rows as u32), 256, Args::new().p(self.base(w)).p(wf).i(rows as i32).i(cols as i32))?,
+                    None => self.launch(dq, ((cols as u32).div_ceil(256), rows as u32), 256, Args::new().p(self.base(w)).p(wf).i(rows as i32).i(cols as i32))?,
+                }
                 let total = nbp * cols;
                 self.launch(tf, ((total as u32).div_ceil(256), 1), 256, Args::new().p(x).p(xf).i((nb * cols) as i32).i(total as i32))?;
                 let a = Args::new().p(wf).p(xf).p(y).i(rows as i32).i(cols as i32).i(nbp as i32).i(nb as i32);
