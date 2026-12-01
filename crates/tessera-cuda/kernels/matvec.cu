@@ -1378,13 +1378,36 @@ __device__ __forceinline__ void gdn_rec_body(const float* x, const float* beta, 
 #pragma unroll
         for (int c = 0; c < C; ++c) m[r][c] = s[((size_t)h * D + j0 + r) * D + lane + 32 * c];
     const float scale = rsqrtf((float)D);
-    for (int b = 0; b < nb; ++b) {
+    const float dth = dt[h], ah = a[h];
+    // the next token's inputs are loaded while this one is computed
+    float nq[C], nk_[C], nvv[8], nbe = 0.f, nal = 0.f;
+    auto fetch = [&](int b) {
         const float* xb = x + (size_t)b * xs;
-        float q[C], k[C], sq = 0.f, sk2 = 0.f;
 #pragma unroll
         for (int c = 0; c < C; ++c) {
-            q[c] = xb[kh * D + lane + 32 * c];
-            k[c] = xb[key_dim + kh * D + lane + 32 * c];
+            nq[c] = xb[kh * D + lane + 32 * c];
+            nk_[c] = xb[key_dim + kh * D + lane + 32 * c];
+        }
+#pragma unroll
+        for (int r = 0; r < 8; ++r) nvv[r] = xb[2 * key_dim + h * D + j0 + r];
+        nbe = beta[b * nv + h];
+        nal = alpha[b * nv + h];
+    };
+    if (nb > 0) fetch(0);
+    for (int b = 0; b < nb; ++b) {
+        float q[C], k[C], v[8];
+#pragma unroll
+        for (int c = 0; c < C; ++c) {
+            q[c] = nq[c];
+            k[c] = nk_[c];
+        }
+#pragma unroll
+        for (int r = 0; r < 8; ++r) v[r] = nvv[r];
+        const float be = nbe, al = nal;
+        if (b + 1 < nb) fetch(b + 1);
+        float sq = 0.f, sk2 = 0.f;
+#pragma unroll
+        for (int c = 0; c < C; ++c) {
             sq += q[c] * q[c];
             sk2 += k[c] * k[c];
         }
@@ -1398,28 +1421,47 @@ __device__ __forceinline__ void gdn_rec_body(const float* x, const float* beta, 
             q[c] *= iq;
             k[c] *= ik;
         }
-        const float bt = 1.f / (1.f + __expf(-beta[b * nv + h]));
-        const float xa = alpha[b * nv + h] + dt[h];
+        const float bt = 1.f / (1.f + __expf(-be));
+        const float xa = al + dth;
         const float sp = xa > 20.f ? xa : log1pf(__expf(xa));
-        const float decay = __expf(sp * a[h]);
+        const float decay = __expf(sp * ah);
+        // all 8 rows' dot products, then their reductions together
+        float dot[8];
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            float dot = 0.f;
+            float t = 0.f;
 #pragma unroll
             for (int c = 0; c < C; ++c) {
                 m[r][c] *= decay;
-                dot += m[r][c] * k[c];
+                t += m[r][c] * k[c];
             }
-            for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, o);
-            const float delta = (xb[2 * key_dim + h * D + j0 + r] - dot) * bt;
-            float out = 0.f;
+            dot[r] = t;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+            for (int r = 0; r < 8; ++r) dot[r] += __shfl_xor_sync(0xffffffff, dot[r], o);
+        float out[8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float delta = (v[r] - dot[r]) * bt;
+            float t = 0.f;
 #pragma unroll
             for (int c = 0; c < C; ++c) {
                 m[r][c] += delta * k[c];
-                out += m[r][c] * q[c];
+                t += m[r][c] * q[c];
             }
-            for (int o = 16; o > 0; o >>= 1) out += __shfl_xor_sync(0xffffffff, out, o);
-            if (lane == 0) y[(size_t)b * nv * D + h * D + j0 + r] = out * scale;
+            out[r] = t;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+            for (int r = 0; r < 8; ++r) out[r] += __shfl_xor_sync(0xffffffff, out[r], o);
+        if (lane < 8) {
+            float o8 = out[0];
+#pragma unroll
+            for (int r = 1; r < 8; ++r) if (lane == r) o8 = out[r];
+            y[(size_t)b * nv * D + h * D + j0 + lane] = o8 * scale;
         }
     }
 #pragma unroll

@@ -352,7 +352,7 @@ impl Cuda {
                         }
                     }
                     if std::env::var_os("TESSERA_CUDA_NO_FLASH_TC").is_none() {
-                        for hd in [64usize, 128] {
+                        for hd in [64usize, 128, 256] {
                             if let Some(f) = g2(&format!("flash_tc_{hd}")) {
                                 flash_tc.push((hd, f));
                             }
@@ -789,7 +789,10 @@ impl Graph for Cuda {
         }
         // prompts with the f16 cache: tensor cores
         if half && nb * group > 8 && hd % 8 == 0 {
-            if let Some(&(_, f)) = self.flash_tc.iter().find(|(m, _)| hd <= *m && (*m == 64 || hd > 64)) {
+            let want = Self::flash_hd(hd).unwrap_or(0);
+            if let Some(&(m, f)) = self.flash_tc.iter().find(|(m, _)| *m == want) {
+                // head size 256: 2 warps (32 rows) per block so the tiles fit in shared memory
+                let (rows_per_block, threads) = if m == 256 { (32, 64) } else { (64, 128) };
                 let a = Args::new()
                     .p(q)
                     .p(kc)
@@ -804,7 +807,7 @@ impl Graph for Cuda {
                     .p(self.pos_ptr(pos0))
                     .i(window as i32)
                     .f(scale);
-                return self.launch(f, ((n_head / group) as u32, (nb * group).div_ceil(64) as u32), 128, a);
+                return self.launch(f, ((n_head / group) as u32, (nb * group).div_ceil(rows_per_block) as u32), threads, a);
             }
         }
         if let Some((name, rows_per_block, hdm, decode)) = fa.filter(|_| self.flash) {

@@ -205,20 +205,20 @@ extern "C" __global__ void __launch_bounds__(256) gemm_f16_t(const __half* w, co
 // the keys in tiles of 32: the first finds each row's max and sum, the second turns scores into probabilities
 // right away and multiplies them with the values, so the tensor-core accumulators never need rescaling.
 // q: f32 (scaled here); kc, vc: f16 with rows of kv_dim; out: f32. HD = 64 or 128.
-template <int HD>
+template <int HD, int W, int BK>
 __device__ __forceinline__ void flash_tc_body(const float* q, const __half* kc, const __half* vc, float* out, int nb, int n_head,
                                               int group, int hd, int kv_dim, int pos0, int window, float scale) {
-    constexpr int LQ = HD + 8, LS = 32, LP = 40, BK = 32;
-    __shared__ __align__(32) __half qs[64 * LQ];
+    constexpr int LQ = HD + 8, LS = BK, LP = BK + 8, ROWS = 16 * W, NT = 32 * W, HC = BK / 2;
+    __shared__ __align__(32) __half qs[ROWS * LQ];
     __shared__ __align__(32) __half ks[BK * LQ];
     __shared__ __align__(32) __half vs[BK * LQ];
-    __shared__ __align__(32) float ss[4 * 16 * LS];
-    __shared__ __align__(32) __half ps[4 * 16 * LP];
+    __shared__ __align__(32) float ss[W * 16 * LS];
+    __shared__ __align__(32) __half ps[W * 16 * LP];
     const int n_kv = n_head / group, kh = blockIdx.x % n_kv;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, tid = threadIdx.x;
-    const int r0 = blockIdx.y * 64, nr = min(64, nb * group - r0);
+    const int r0 = blockIdx.y * ROWS, nr = min(ROWS, nb * group - r0);
     if (nr <= 0) return;
-    for (int e = tid; e < 64 * HD; e += 128) {
+    for (int e = tid; e < ROWS * HD; e += NT) {
         const int i = e / HD, d = e - i * HD;
         float v = 0.f;
         if (i < nr && d < hd) {
@@ -228,7 +228,7 @@ __device__ __forceinline__ void flash_tc_body(const float* q, const __half* kc, 
         qs[i * LQ + d] = __float2half(v);
     }
     // this lane's row (lane / 2) and half of the 32 scores (lane % 2)
-    const int row = lane >> 1, c0 = (lane & 1) * 16;
+    const int row = lane >> 1, c0 = (lane & 1) * HC;
     const int ri = warp * 16 + row;
     const bool live = ri < nr;
     const int pos = pos0 + (r0 + min(ri, nr - 1)) / group;
@@ -238,7 +238,7 @@ __device__ __forceinline__ void flash_tc_body(const float* q, const __half* kc, 
     float* sw = ss + warp * 16 * LS;
     __half* pw = ps + warp * 16 * LP;
     auto load_tile = [&](const __half* src, __half* dst, int t0, int nk) {
-        for (int e = tid; e < BK * (HD / 8); e += 128) {
+        for (int e = tid; e < BK * (HD / 8); e += NT) {
             const int k = e / (HD / 8), c = (e % (HD / 8)) * 8;
             uint4 v = make_uint4(0, 0, 0, 0);
             if (k < nk && c < hd) v = *(const uint4*)(src + (size_t)(t0 + k) * kv_dim + (size_t)kh * hd + c);
@@ -247,7 +247,7 @@ __device__ __forceinline__ void flash_tc_body(const float* q, const __half* kc, 
     };
     auto scores = [&]() {
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
+        for (int j = 0; j < BK / 16; ++j) {
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
             wmma::fill_fragment(acc, 0.f);
 #pragma unroll
@@ -271,7 +271,7 @@ __device__ __forceinline__ void flash_tc_body(const float* q, const __half* kc, 
         __syncthreads();
         scores();
         float mx = -1e30f;
-        for (int c = 0; c < 16; ++c) {
+        for (int c = 0; c < HC; ++c) {
             const int t = t0 + c0 + c;
             if (live && c0 + c < nk && t <= pos && t >= lo) mx = fmaxf(mx, sw[row * LS + c0 + c]);
         }
@@ -280,7 +280,7 @@ __device__ __forceinline__ void flash_tc_body(const float* q, const __half* kc, 
         const float mn = fmaxf(m, mx);
         float s = 0.f;
         if (mx > -1e29f) {
-            for (int c = 0; c < 16; ++c) {
+            for (int c = 0; c < HC; ++c) {
                 const int t = t0 + c0 + c;
                 if (live && c0 + c < nk && t <= pos && t >= lo) s += __expf(sw[row * LS + c0 + c] - mn);
             }
@@ -303,7 +303,7 @@ __device__ __forceinline__ void flash_tc_body(const float* q, const __half* kc, 
         load_tile(vc, vs, t0, nk);
         __syncthreads();
         scores();
-        for (int c = 0; c < 16; ++c) {
+        for (int c = 0; c < HC; ++c) {
             const int t = t0 + c0 + c;
             const bool ok = live && c0 + c < nk && t <= pos && t >= lo;
             pw[row * LP + c0 + c] = __float2half(ok ? __expf(sw[row * LS + c0 + c] - m) * il : 0.f);
@@ -322,14 +322,13 @@ __device__ __forceinline__ void flash_tc_body(const float* q, const __half* kc, 
         }
         __syncthreads();
     }
-    // out: two 16 x 16 pieces at a time through this warp's score scratch
+    // out: one 16 x 16 piece at a time through this warp's score scratch
 #pragma unroll
-    for (int j = 0; j < HD / 16; j += 2) {
+    for (int j = 0; j < HD / 16; ++j) {
         wmma::store_matrix_sync(sw, o[j], LS, wmma::mem_row_major);
-        wmma::store_matrix_sync(sw + 16, o[j + 1], LS, wmma::mem_row_major);
         __syncwarp();
-        for (int e = lane; e < 16 * 32; e += 32) {
-            const int rr = e >> 5, cc = e & 31, i = warp * 16 + rr, d = 16 * j + cc;
+        for (int e = lane; e < 256; e += 32) {
+            const int rr = e >> 4, cc = e & 15, i = warp * 16 + rr, d = 16 * j + cc;
             if (i < nr && d < hd) {
                 const int r = r0 + i, b = r / group, h = kh * group + r % group;
                 out[((size_t)b * n_head + h) * hd + d] = sw[rr * LS + cc];
@@ -339,16 +338,16 @@ __device__ __forceinline__ void flash_tc_body(const float* q, const __half* kc, 
     }
 }
 
-extern "C" __global__ void __launch_bounds__(128) flash_tc_64(const float* q, const __half* kc, const __half* vc, float* out, int nb,
-                                                             int n_head, int group, int hd, int kv_dim, int pos0, const int* pp,
-                                                             int window, float scale) {
-    flash_tc_body<64>(q, kc, vc, out, nb, n_head, group, hd, kv_dim, pp ? *pp : pos0, window, scale);
-}
-extern "C" __global__ void __launch_bounds__(128) flash_tc_128(const float* q, const __half* kc, const __half* vc, float* out, int nb,
-                                                              int n_head, int group, int hd, int kv_dim, int pos0, const int* pp,
-                                                              int window, float scale) {
-    flash_tc_body<128>(q, kc, vc, out, nb, n_head, group, hd, kv_dim, pp ? *pp : pos0, window, scale);
-}
+#define FLASH_TC(HD, W, BK)                                                                                             \
+    extern "C" __global__ void __launch_bounds__(32 * W) flash_tc_##HD(const float* q, const __half* kc, const __half* vc,\
+                                                                       float* out, int nb, int n_head, int group, int hd,\
+                                                                       int kv_dim, int pos0, const int* pp, int window, \
+                                                                       float scale) {                                   \
+        flash_tc_body<HD, W, BK>(q, kc, vc, out, nb, n_head, group, hd, kv_dim, pp ? *pp : pos0, window, scale);        \
+    }
+FLASH_TC(64, 4, 32)
+FLASH_TC(128, 4, 32)
+FLASH_TC(256, 2, 16)
 
 // ---- prompts straight from the quantised weights ----
 // The tiled GEMM above, but each thread unpacks its 16 weights of the next 32-wide slice from the GGUF blocks into
