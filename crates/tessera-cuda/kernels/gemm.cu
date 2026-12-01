@@ -349,3 +349,191 @@ extern "C" __global__ void __launch_bounds__(128) flash_tc_128(const float* q, c
                                                               int window, float scale) {
     flash_tc_body<128>(q, kc, vc, out, nb, n_head, group, hd, kv_dim, pp ? *pp : pos0, window, scale);
 }
+
+// ---- prompts straight from the quantised weights ----
+// The tiled GEMM above, but each thread unpacks its 16 weights of the next 32-wide slice from the GGUF blocks into
+// shared memory itself, and the tokens are converted to f16 on the way in: no unpack pass, no f16 copy of W.
+// deq16(row, e0, out): weights e0..e0+15 of a row (e0 % 16 == 0).
+struct GQ8_0 {
+    static constexpr int QK = 32, TS = 34;
+    static __device__ __forceinline__ void deq16(const u8* r, int e0, __half* o) {
+        const u8* b = r + (e0 >> 5) * 34;
+        const float d = h2f(b, 0);
+        const signed char* q = (const signed char*)b + 2 + (e0 & 31);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) o[j] = __float2half(d * q[j]);
+    }
+};
+struct GQ4_0 {
+    static constexpr int QK = 32, TS = 18;
+    static __device__ __forceinline__ void deq16(const u8* r, int e0, __half* o) {
+        const u8* b = r + (e0 >> 5) * 18;
+        const float d = h2f(b, 0);
+        const bool hi = (e0 & 31) >= 16;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) o[j] = __float2half(d * ((hi ? (b[2 + j] >> 4) : (b[2 + j] & 15)) - 8));
+    }
+};
+struct GQ4_K {
+    static constexpr int QK = 256, TS = 144;
+    static __device__ __forceinline__ void deq16(const u8* r, int e0, __half* o) {
+        const u8* b = r + (e0 >> 8) * 144;
+        const int i = e0 & 255, g = i >> 6, l0 = i & 63;
+        int sc, mn;
+        scale_min_k4(2 * g + (l0 >= 32), b + 4, sc, mn);
+        const float d = h2f(b, 0) * sc, m = h2f(b, 2) * mn;
+        const u8* q = b + 16 + 32 * g + (l0 & 31);
+        const bool hi = l0 >= 32;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) o[j] = __float2half(d * (hi ? (q[j] >> 4) : (q[j] & 15)) - m);
+    }
+};
+struct GQ5_K {
+    static constexpr int QK = 256, TS = 176;
+    static __device__ __forceinline__ void deq16(const u8* r, int e0, __half* o) {
+        const u8* b = r + (e0 >> 8) * 176;
+        const int i = e0 & 255, g = i >> 6, l0 = i & 63, ll0 = l0 & 31;
+        int sc, mn;
+        scale_min_k4(2 * g + (l0 >= 32), b + 4, sc, mn);
+        const float d = h2f(b, 0) * sc, m = h2f(b, 2) * mn;
+        const bool hi = l0 >= 32;
+        const int bit = hi ? (2 << (2 * g)) : (1 << (2 * g));
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const u8 v = b[48 + 32 * g + ll0 + j];
+            const int q = (hi ? (v >> 4) : (v & 15)) + ((b[16 + ll0 + j] & bit) ? 16 : 0);
+            o[j] = __float2half(d * q - m);
+        }
+    }
+};
+struct GQ6_K {
+    static constexpr int QK = 256, TS = 210;
+    static __device__ __forceinline__ void deq16(const u8* r, int e0, __half* o) {
+        const u8* b = r + (e0 >> 8) * 210;
+        const int i = e0 & 255, n = i >> 7, rr = i & 127, g = rr >> 5, l0 = rr & 31;
+        const u8* ql = b + 64 * n + ((g & 1) ? 32 : 0) + l0;
+        const u8* qh = b + 128 + 32 * n + l0;
+        const float d = h2f(b, 208) * (float)(signed char)b[192 + 8 * n + (l0 >> 4) + 2 * g];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int lo = (g & 2) ? (ql[j] >> 4) : (ql[j] & 15);
+            o[j] = __float2half(d * ((lo | (((qh[j] >> (2 * g)) & 3) << 4)) - 32));
+        }
+    }
+};
+struct GF16 {
+    static constexpr int QK = 1, TS = 2;
+    static __device__ __forceinline__ void deq16(const u8* r, int e0, __half* o) {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) o[j] = ((const __half*)r)[e0 + j];
+    }
+};
+struct GF32 {
+    static constexpr int QK = 1, TS = 4;
+    static __device__ __forceinline__ void deq16(const u8* r, int e0, __half* o) {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) o[j] = __float2half(((const float*)r)[e0 + j]);
+    }
+};
+
+template <class T>
+__device__ __forceinline__ void gemm_q_body(const u8* w, const float* x, float* y, int rows, int cols, int nb) {
+    __shared__ __align__(32) __half as[2][GT_M * GT_LD];
+    __shared__ __align__(32) __half bs[2][GT_N * GT_LD];
+    const int tid = threadIdx.x, warp = tid >> 5;
+    const int m0 = blockIdx.x * GT_M, n0 = blockIdx.y * GT_N;
+    const int wm = (warp & 3) * 32, wn = (warp >> 2) * 32;
+    const size_t row_bytes = (size_t)(cols / T::QK) * T::TS;
+    // A: row tid / 2, 16 weights at (tid % 2) * 16; B: token tid / 4, 8 values at (tid % 4) * 8
+    const int ar = tid >> 1, ac = (tid & 1) * 16, br = tid >> 2, bc = (tid & 3) * 8;
+    __align__(16) __half wa[16];
+    __align__(16) __half xb[8];
+    auto fetch = [&](int k) {
+        if (m0 + ar < rows) {
+            T::deq16(w + (size_t)(m0 + ar) * row_bytes, k + ac, wa);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) wa[j] = __float2half(0.f);
+        }
+        if (n0 + br < nb) {
+            const float4* p = (const float4*)(x + (size_t)(n0 + br) * cols + k + bc);
+            const float4 u = p[0], v = p[1];
+            xb[0] = __float2half(u.x);
+            xb[1] = __float2half(u.y);
+            xb[2] = __float2half(u.z);
+            xb[3] = __float2half(u.w);
+            xb[4] = __float2half(v.x);
+            xb[5] = __float2half(v.y);
+            xb[6] = __float2half(v.z);
+            xb[7] = __float2half(v.w);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) xb[j] = __float2half(0.f);
+        }
+    };
+    auto stash = [&](int buf) {
+        *(uint4*)(&as[buf][ar * GT_LD + ac]) = *(const uint4*)wa;
+        *(uint4*)(&as[buf][ar * GT_LD + ac + 8]) = *(const uint4*)(wa + 8);
+        *(uint4*)(&bs[buf][br * GT_LD + bc]) = *(const uint4*)xb;
+    };
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) wmma::fill_fragment(acc[i][j], 0.f);
+    fetch(0);
+    stash(0);
+    __syncthreads();
+    int buf = 0;
+    for (int k = 0; k < cols; k += GT_K) {
+        const bool more = k + GT_K < cols;
+        if (more) fetch(k + GT_K);
+#pragma unroll
+        for (int kk = 0; kk < GT_K; kk += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a[2];
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> bf[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) wmma::load_matrix_sync(a[i], &as[buf][(wm + 16 * i) * GT_LD + kk], GT_LD);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) wmma::load_matrix_sync(bf[j], &bs[buf][(wn + 16 * j) * GT_LD + kk], GT_LD);
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int j = 0; j < 2; ++j) wmma::mma_sync(acc[i][j], a[i], bf[j], acc[i][j]);
+        }
+        if (more) {
+            stash(buf ^ 1);
+            __syncthreads();
+            buf ^= 1;
+        }
+    }
+    __syncthreads();
+    float* t = (float*)&as[0][0] + warp * 256;
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int r = m0 + wm + 16 * i, bb = n0 + wn + 16 * j;
+            if (r >= rows || bb >= nb) continue;
+            wmma::store_matrix_sync(t, acc[i][j], 16, wmma::mem_col_major);
+            __syncwarp();
+            for (int e = tid & 31; e < 256; e += 32) {
+                const int ri = e & 15, bj = e >> 4;
+                if (bb + bj < nb && r + ri < rows) y[(size_t)(bb + bj) * rows + r + ri] = t[e];
+            }
+            __syncwarp();
+        }
+}
+
+#define GEMM_Q(name, T)                                                                                                  \
+    extern "C" __global__ void __launch_bounds__(256) gemm_q_##name(const u8* w, const float* x, float* y, int rows,    \
+                                                                   int cols, int nb) {                                 \
+        gemm_q_body<T>(w, x, y, rows, cols, nb);                                                                        \
+    }
+GEMM_Q(q8_0, GQ8_0)
+GEMM_Q(q4_0, GQ4_0)
+GEMM_Q(q4_k, GQ4_K)
+GEMM_Q(q5_k, GQ5_K)
+GEMM_Q(q6_k, GQ6_K)
+GEMM_Q(f16, GF16)
+GEMM_Q(f32, GF32)
