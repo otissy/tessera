@@ -1,0 +1,10 @@
+[package]
+name = "tessera-gguf"
+description = "GGUF reader and writer for the Tessera inference engine (all ggml types incl. MXFP4, NVFP4, Q1_0, Q2_0, F8_E4M3)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

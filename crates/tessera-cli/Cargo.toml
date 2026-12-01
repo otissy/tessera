@@ -1,0 +1,15 @@
+[package]
+name = "tessera-llm"
+description = "Tessera: an LLM inference engine in Rust, from scratch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "tessera"
+path = "src/main.rs"
+
+[dependencies]
+tessera-gguf = { path = "../tessera-gguf" }
