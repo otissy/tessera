@@ -47,9 +47,14 @@ for spec in sys.argv[3:]:
     failed |= bad > 0
 
     n = "48"
-    _, a, ea = sh([os.path.join(llama_dir, "llama-simple"), "-m", model, "-n", n, prompt])
-    code, b, eb = sh([tessera, "run", model, "-n", n, "--threads", "4", prompt])
-    a, b = a.rstrip(), b.rstrip()
+    # only the generated text on both sides, greedy
+    _, a, ea = sh([os.path.join(llama_dir, "llama-completion"), "-m", model, "-n", n, "--temp", "0", "--no-display-prompt",
+                   "-no-cnv", "-c", "512", "-p", prompt])
+    code, b, eb = sh([tessera, "run", model, "-n", n, "--threads", "4", "--no-display-prompt", prompt])
+    a = a.replace("[end of text]", "").strip()
+    b = b.strip()
+    if not a:
+        print("  llama-completion printed nothing:", ea[-800:])
     common = 0
     while common < min(len(a), len(b)) and a[common] == b[common]:
         common += 1
@@ -64,6 +69,6 @@ for spec in sys.argv[3:]:
         # llama.cpp rounds activations to 8 bits for quantised dot products, so a late divergence is expected;
         # an early one means a bug.
         print(f"  generation: same for the first {common} characters, then differs")
-        failed |= common < len(prompt) + 40
+        failed |= common < 40
 
 sys.exit(1 if failed else 0)

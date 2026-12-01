@@ -15,7 +15,7 @@ use tessera_model::{Model, Session};
 const USAGE: &str = "usage:
   tessera inspect  <model.gguf>
   tessera tokenize <model.gguf> <text>
-  tessera run      <model.gguf> [-n tokens] [--temp t] [--top-k k] [--top-p p] [--seed s] [--ctx n] [--threads n] <prompt>";
+  tessera run      <model.gguf> [-n tokens] [--temp t] [--top-k k] [--top-p p] [--seed s] [--ctx n] [--threads n] [--no-display-prompt] <prompt>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -58,6 +58,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut ctx: Option<usize> = None;
     let mut threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let mut prompt: Option<&str> = None;
+    let mut show_prompt = true;
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
         let mut val = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
@@ -69,6 +70,7 @@ fn run(args: &[String]) -> Result<(), String> {
             "--top-p" => top_p = num(val("--top-p")?, "--top-p")? as f32,
             "--seed" => seed = num(val("--seed")?, "--seed")? as u64,
             "--ctx" => ctx = Some(num(val("--ctx")?, "--ctx")? as usize),
+            "--no-display-prompt" => show_prompt = false,
             "--threads" | "-t" => threads = num(val("--threads")?, "--threads")?.max(1.0) as usize,
             s if s.starts_with('-') && s.len() > 1 => return Err(format!("unknown option {s}\n{USAGE}")),
             s => prompt = Some(s),
@@ -92,8 +94,10 @@ fn run(args: &[String]) -> Result<(), String> {
     let load = t0.elapsed();
 
     let mut out = Utf8Out::default();
-    for &id in &ids {
-        out.push(&tok.piece(id, true));
+    if show_prompt {
+        for &id in &ids {
+            out.push(&tok.piece(id, true));
+        }
     }
     let t1 = Instant::now();
     let mut logits = Vec::new();
