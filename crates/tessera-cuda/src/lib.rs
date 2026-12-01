@@ -111,6 +111,11 @@ pub struct Cuda {
     funcs: Vec<(GgmlType, CuFunction)>,
     /// faster kernels (decode once, up to 8 tokens per weight pass) for the common formats
     fast: Vec<(GgmlType, CuFunction)>,
+    /// single-token kernels on 8-bit activations with dp4a, plus the activation quantiser
+    dp4a: Vec<(GgmlType, CuFunction)>,
+    quantize: Option<CuFunction>,
+    /// device scratch for the 8-bit activation (capacity in values)
+    q8: Mutex<(u64, u64, usize)>,
     ops: Vec<(&'static str, CuFunction)>,
     name: String,
     total: usize,
@@ -189,6 +194,20 @@ impl Cuda {
                     fast.push((ty, f));
                 }
             }
+            let get = |k: &str| {
+                let mut f = std::ptr::null_mut();
+                let kn = std::ffi::CString::new(k).unwrap();
+                ((api.cuModuleGetFunction)(&mut f, module, kn.as_ptr()) == 0).then_some(f)
+            };
+            let quantize = get("quantize_q8").filter(|_| std::env::var_os("TESSERA_CUDA_NO_DP4A").is_none());
+            let mut dp4a = Vec::new();
+            if quantize.is_some() {
+                for (ty, k) in [(GgmlType::Q8_0, "mvq_q8_0"), (GgmlType::Q4_0, "mvq_q4_0"), (GgmlType::Q4K, "mvq_q4_k"), (GgmlType::Q6K, "mvq_q6_k")] {
+                    if let Some(f) = get(k) {
+                        dp4a.push((ty, f));
+                    }
+                }
+            }
             // whole-layer kernels: optional, older PTX may not have them
             let mut ops = Vec::new();
             for k in ["rms_norm", "rope", "attention", "add", "add_bias", "glu", "store_kv"] {
@@ -203,6 +222,9 @@ impl Cuda {
                 ctx,
                 funcs,
                 fast,
+                dp4a,
+                quantize,
+                q8: Mutex::new((0, 0, 0)),
                 ops,
                 name,
                 total,
@@ -278,6 +300,27 @@ impl Cuda {
     fn launch_matmul(&self, w: DevMat, ty: GgmlType, rows: usize, cols: usize, x: u64, y: u64, nb: usize) -> Result<(), String> {
         const WARPS: u32 = 4;
         let gx = (rows as u32).div_ceil(WARPS);
+        // one token on a format with a dp4a kernel: 8-bit activation, integer dot products
+        if nb == 1 && cols % 32 == 0 {
+            if let (Some(q), Some(f)) = (self.quantize, self.dp4a.iter().find(|(t, _)| *t == ty).map(|(_, f)| *f)) {
+                let mut sc = self.q8.lock().unwrap_or_else(|e| e.into_inner());
+                if sc.2 < cols {
+                    if sc.2 > 0 {
+                        // queued kernels may still read the old buffers
+                        self.check(unsafe { (self.api.cuCtxSynchronize)() }, "cuCtxSynchronize")?;
+                        unsafe {
+                            (self.api.cuMemFree_v2)(sc.0);
+                            (self.api.cuMemFree_v2)(sc.1);
+                        }
+                    }
+                    let cap = cols.next_power_of_two().max(4096);
+                    *sc = (self.alloc(cap)?, self.alloc(cap / 32 * 4)?, cap);
+                }
+                let (xq, xd) = (sc.0, sc.1);
+                self.launch(q, ((cols as u32 / 32).div_ceil(WARPS), 1), 32 * WARPS, Args::new().p(x).p(xq).p(xd).i(cols as i32))?;
+                return self.launch(f, (gx, 1), 32 * WARPS, Args::new().p(self.base(w)).p(xq).p(xd).p(y).i(rows as i32).i(cols as i32));
+            }
+        }
         // one token: the lane-interleaved kernel reads memory in step (faster); batches: decode once, 8 tokens a pass
         let fast = if nb >= 4 { self.fast.iter().find(|(t, _)| *t == ty).map(|(_, f)| *f) } else { None };
         if let Some(f) = fast {

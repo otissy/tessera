@@ -371,3 +371,118 @@ FAST(q4_0, D4_0)
 FAST(q4_k, D4_K)
 FAST(q5_k, D5_K)
 FAST(q6_k, D6_K)
+
+// ---- single-token products with 8-bit activations and dp4a (4 byte products per instruction) ----
+// quantize_q8: x (n floats) -> xq (n int8) + xd (n/32 scales), one warp per 32 values.
+extern "C" __global__ void quantize_q8(const float* x, signed char* xq, float* xd, int n) {
+    int blk = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (blk * 32 >= n) return;
+    float v = x[blk * 32 + lane];
+    float a = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
+    float d = a / 127.f;
+    xq[blk * 32 + lane] = (signed char)(d == 0.f ? 0 : __float2int_rn(v / d));
+    if (lane == 0) xd[blk] = d;
+}
+
+__device__ __forceinline__ int ld16x2(const u8* p) {  // 4 bytes from a 2-aligned address
+    const unsigned short* h = (const unsigned short*)p;
+    return (int)((unsigned)h[0] | ((unsigned)h[1] << 16));
+}
+__device__ __forceinline__ int ld32(const signed char* p) { return *(const int*)p; }
+
+__device__ __forceinline__ float warp_sum(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffff, v, o);
+    return v;
+}
+
+#define ROW_SETUP(TS, QK) \
+    const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5); \
+    const int lane = threadIdx.x & 31; \
+    if (row >= rows) return; \
+    const int nblk = cols / QK; \
+    const u8* r = w + (size_t)row * nblk * TS;
+
+// Q8_0: 8 lanes per block (4 values each), 4 blocks per warp step
+extern "C" __global__ void mvq_q8_0(const u8* w, const signed char* xq, const float* xd, float* y, int rows, int cols) {
+    ROW_SETUP(34, 32)
+    float s = 0.f;
+    const int sub = lane & 7;
+    for (int i = lane >> 3; i < nblk; i += 4) {
+        const u8* b = r + (size_t)i * 34;
+        int q = ld16x2(b + 2 + 4 * sub);
+        int a = ld32(xq + i * 32 + 4 * sub);
+        s += h2f(b, 0) * xd[i] * (float)__dp4a(q, a, 0);
+    }
+    s = warp_sum(s);
+    if (lane == 0) y[row] = s;
+}
+
+// Q4_0: 4 lanes per block (4 bytes = 8 nibbles each), 8 blocks per warp step
+extern "C" __global__ void mvq_q4_0(const u8* w, const signed char* xq, const float* xd, float* y, int rows, int cols) {
+    ROW_SETUP(18, 32)
+    float s = 0.f;
+    const int sub = lane & 3;
+    for (int i = lane >> 2; i < nblk; i += 8) {
+        const u8* b = r + (size_t)i * 18;
+        int q = ld16x2(b + 2 + 4 * sub);
+        int lo = q & 0x0f0f0f0f, hi = (q >> 4) & 0x0f0f0f0f;
+        int a0 = ld32(xq + i * 32 + 4 * sub), a1 = ld32(xq + i * 32 + 16 + 4 * sub);
+        int dot = __dp4a(lo, a0, __dp4a(hi, a1, 0));
+        int sa = __dp4a(0x01010101, a0, __dp4a(0x01010101, a1, 0));
+        s += h2f(b, 0) * xd[i] * (float)(dot - 8 * sa);
+    }
+    s = warp_sum(s);
+    if (lane == 0) y[row] = s;
+}
+
+// Q4_K: one superblock per warp step, each lane one 4-byte word of the 128 quant bytes
+extern "C" __global__ void mvq_q4_k(const u8* w, const signed char* xq, const float* xd, float* y, int rows, int cols) {
+    ROW_SETUP(144, 256)
+    float s = 0.f;
+    const int g = lane >> 3, p = 4 * (lane & 7);  // 64-value group, position inside 32
+    for (int i = 0; i < nblk; ++i) {
+        const u8* b = r + (size_t)i * 144;
+        int q = *(const int*)(b + 16 + 32 * g + p);
+        int lo = q & 0x0f0f0f0f, hi = (q >> 4) & 0x0f0f0f0f;
+        int sc0, m0, sc1, m1;
+        scale_min_k4(2 * g, b + 4, sc0, m0);
+        scale_min_k4(2 * g + 1, b + 4, sc1, m1);
+        const int e0 = 256 * i + 64 * g + p, e1 = e0 + 32;
+        int a0 = ld32(xq + e0), a1 = ld32(xq + e1);
+        float d0 = xd[e0 >> 5], d1 = xd[e1 >> 5];
+        float d = h2f(b, 0), dmin = h2f(b, 2);
+        s += d * (sc0 * d0 * (float)__dp4a(lo, a0, 0) + sc1 * d1 * (float)__dp4a(hi, a1, 0))
+           - dmin * (m0 * d0 * (float)__dp4a(0x01010101, a0, 0) + m1 * d1 * (float)__dp4a(0x01010101, a1, 0));
+    }
+    s = warp_sum(s);
+    if (lane == 0) y[row] = s;
+}
+
+// Q6_K: one superblock per warp step; lanes 0-15 the first 128 values, 16-31 the second
+extern "C" __global__ void mvq_q6_k(const u8* w, const signed char* xq, const float* xd, float* y, int rows, int cols) {
+    ROW_SETUP(210, 256)
+    float s = 0.f;
+    const int n = lane >> 4, k = lane & 15;
+    const int second = k >= 8;              // ql bytes 32..63 of this half
+    const int l = 4 * (k & 7);              // position inside 32
+    for (int i = 0; i < nblk; ++i) {
+        const u8* b = r + (size_t)i * 210;
+        int ql = ld16x2(b + 64 * n + (second ? 32 : 0) + l);
+        int qh = ld16x2(b + 128 + 32 * n + l);
+        int lo = ql & 0x0f0f0f0f, hi = (ql >> 4) & 0x0f0f0f0f;
+        int hlo = (qh >> (second ? 2 : 0)) & 0x03030303, hhi = (qh >> (second ? 6 : 4)) & 0x03030303;
+        int u0 = lo | (hlo << 4), u1 = hi | (hhi << 4);           // values + 32
+        const int base = 256 * i + 128 * n + (second ? 32 : 0) + l;
+        const int e0 = base, e1 = base + 64;                        // q1/q2 and q3/q4 positions
+        int a0 = ld32(xq + e0), a1 = ld32(xq + e1);
+        const signed char* sc = (const signed char*)(b + 192 + 8 * n);
+        int s0 = sc[(l >> 4) + (second ? 2 : 0)], s1 = sc[(l >> 4) + (second ? 6 : 4)];
+        int t0 = __dp4a(u0, a0, 0) - 32 * __dp4a(0x01010101, a0, 0);
+        int t1 = __dp4a(u1, a1, 0) - 32 * __dp4a(0x01010101, a1, 0);
+        s += h2f(b, 208) * (s0 * xd[e0 >> 5] * (float)t0 + s1 * xd[e1 >> 5] * (float)t1);
+    }
+    s = warp_sum(s);
+    if (lane == 0) y[row] = s;
+}
