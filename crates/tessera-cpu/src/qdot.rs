@@ -144,21 +144,43 @@ impl Kind {
 /// Dot product of one weight row with `act` (picks the AVX2 build when the CPU has it).
 #[inline]
 pub fn row_dot(kind: Kind, row: &[u8], act: &Act) -> f32 {
+    let mut out = [0f32];
+    rows_dot(kind, row, &[act], &mut out);
+    out[0]
+}
+
+/// out[n] = row . acts[n]; the weight row is unpacked once for all activations (at most `MAX_N`).
+#[inline]
+pub fn rows_dot(kind: Kind, row: &[u8], acts: &[&Act], out: &mut [f32]) {
+    debug_assert!(acts.len() <= MAX_N && out.len() >= acts.len());
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx2() {
-            // SAFETY: the CPU supports AVX2 and FMA (checked once at runtime).
-            return unsafe { avx2::row_dot(kind, row, act) };
+            if crate::avx2::has(kind) {
+                // SAFETY: AVX2, FMA and F16C are present (checked once at runtime)
+                unsafe { crate::avx2::rows_dot(kind, row, acts, out) };
+            } else {
+                for (o, a) in out.iter_mut().zip(acts) {
+                    // SAFETY: as above
+                    *o = unsafe { avx2::row_dot(kind, row, a) };
+                }
+            }
+            return;
         }
     }
-    generic(kind, row, act)
+    for (o, a) in out.iter_mut().zip(acts) {
+        *o = generic(kind, row, a);
+    }
 }
+
+/// Most activations one `rows_dot` call takes.
+pub const MAX_N: usize = 4;
 
 #[cfg(target_arch = "x86_64")]
 fn has_avx2() -> bool {
     use std::sync::OnceLock;
     static HAS: OnceLock<bool> = OnceLock::new();
-    *HAS.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && std::env::var_os("TESSERA_NO_AVX2").is_none())
+    *HAS.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c") && std::env::var_os("TESSERA_NO_AVX2").is_none())
 }
 
 /// Name of the kernel set in use, for logs.
@@ -618,6 +640,13 @@ mod tests {
             let scale: f32 = wf.iter().zip(&x).map(|(a, b)| (a * b).abs()).sum::<f32>().max(1e-6);
             assert!((got - want).abs() / scale < 0.02, "{ty}: kernel {got}, dequantised {want}");
             assert!((generic(kind, &row, &act) - got).abs() <= 1e-3 * scale, "{ty}: generic vs dispatched");
+            // several activations at once give the same as one at a time
+            let x2: Vec<f32> = x.iter().map(|v| v * -0.5 + 0.1).collect();
+            let act2 = Act::new(&x2);
+            let mut three = [0f32; 3];
+            rows_dot(kind, &row, &[&act, &act2, &act], &mut three);
+            assert!((three[0] - got).abs() <= 1e-4 * scale && (three[2] - got).abs() <= 1e-4 * scale, "{ty}: batch vs single");
+            assert!((three[1] - row_dot(kind, &row, &act2)).abs() <= 1e-4 * scale, "{ty}: batch vs single (2nd)");
         }
     }
 }

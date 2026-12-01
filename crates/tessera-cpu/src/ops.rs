@@ -43,6 +43,19 @@ impl<'a> QMatrix<'a> {
         }
     }
 
+    /// out[n] = row r . acts[n] (at most qdot::MAX_N activations).
+    #[inline]
+    pub fn row_dots(&self, r: usize, acts: &[&Act], out: &mut [f32]) {
+        match self.kind {
+            Some(k) if k.usable(acts[0]) => qdot::rows_dot(k, self.row(r), acts, out),
+            _ => {
+                for (o, a) in out.iter_mut().zip(acts) {
+                    *o = self.row_dot(r, &a.f);
+                }
+            }
+        }
+    }
+
     /// Row `r` as floats (embedding lookup).
     pub fn row_f32(&self, r: usize, out: &mut [f32]) {
         quant::dequantize(self.ty, self.row(r), out);
@@ -66,13 +79,18 @@ pub fn matmul(w: &QMatrix, xs: &[Act], out: &mut [f32]) {
     let tasks = (pool.threads() * 4).min(rows).max(1);
     let per = rows.div_ceil(tasks);
     let o = SharedMut::new(out);
+    let refs: Vec<&Act> = xs.iter().collect();
     pool.run(rows.div_ceil(per), &|t| {
         let (r0, r1) = (t * per, ((t + 1) * per).min(rows));
-        for (b, x) in xs.iter().enumerate() {
-            // SAFETY: task t writes only rows r0..r1 of each output
-            let dst = unsafe { o.slice(b * rows + r0, r1 - r0) };
-            for (k, y) in dst.iter_mut().enumerate() {
-                *y = w.row_dot_act(r0 + k, x);
+        let mut tmp = [0f32; qdot::MAX_N];
+        // row-major: a weight row stays in cache while it meets every activation
+        for r in r0..r1 {
+            for (c, group) in refs.chunks(qdot::MAX_N).enumerate() {
+                w.row_dots(r, group, &mut tmp[..group.len()]);
+                for (k, v) in tmp[..group.len()].iter().enumerate() {
+                    // SAFETY: task t writes only rows r0..r1 of each output
+                    unsafe { *o.slice((c * qdot::MAX_N + k) * rows + r, 1).get_unchecked_mut(0) = *v };
+                }
             }
         }
     });
