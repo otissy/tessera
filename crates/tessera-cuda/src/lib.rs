@@ -571,8 +571,9 @@ impl Cuda {
     fn launch_matmul(&self, w: DevMat, ty: GgmlType, rows: usize, cols: usize, x: u64, y: u64, nb: usize) -> Result<(), String> {
         const WARPS: u32 = 4;
         let gx = (rows as u32).div_ceil(WARPS);
-        // a batch of 16+ tokens straight from the quantised weights on the tensor cores (prompt processing)
-        if nb >= 16 && cols % 32 == 0 {
+        // 16 to 64 tokens straight from the quantised weights on the tensor cores (one 64-token tile, so every weight
+        // is unpacked once; for more tokens unpacking W to f16 first costs less than unpacking it per tile)
+        if (16..=64).contains(&nb) && cols % 32 == 0 {
             if let Some(f) = self.gemm_q.iter().find(|(t, _)| *t == ty).map(|(_, f)| *f) {
                 let a = Args::new().p(self.base(w)).p(x).p(y).i(rows as i32).i(cols as i32).i(nb as i32);
                 return self.launch(f, ((rows as u32).div_ceil(128), (nb as u32).div_ceil(64)), 256, a);
