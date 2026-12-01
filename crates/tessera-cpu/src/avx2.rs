@@ -115,7 +115,32 @@ unsafe fn q4_0<const N: usize>(row: &[u8], acts: &[&Act], out: &mut [f32]) {
     }
 }
 
+/// The 8 six-bit scales and 8 mins of a Q4_K / Q5_K superblock (12 bytes), as ggml unpacks them: bytes of the
+/// first two words are the scales, bytes of the last two the mins.
 #[inline]
+fn k4_scales(q: &[u8]) -> [u32; 4] {
+    const M1: u32 = 0x3f3f_3f3f;
+    const M2: u32 = 0x0f0f_0f0f;
+    const M3: u32 = 0x0303_0303;
+    let w = |i: usize| u32::from_le_bytes([q[4 * i], q[4 * i + 1], q[4 * i + 2], q[4 * i + 3]]);
+    let (u0, u1, u2) = (w(0), w(1), w(2));
+    let u3 = ((u2 >> 4) & M2) | (((u1 >> 6) & M3) << 4);
+    let mins_lo = u1 & M1;
+    let sc_hi = (u2 & M2) | (((u0 >> 6) & M3) << 4);
+    [u0 & M1, sc_hi, mins_lo, u3]
+}
+
+/// sum over the 8 sub-blocks of min[j] * (sum of the activation's 32 values in sub-block j), as 8 i32 lanes
+#[target_feature(enable = "avx2,fma,f16c")]
+#[inline]
+unsafe fn k4_min_terms(u: &[u32; 4], bsums: &[i16; 16]) -> __m256i {
+    let mins = _mm256_cvtepu8_epi32(_mm_set_epi32(0, 0, u[3] as i32, u[2] as i32));
+    let pair = _mm256_madd_epi16(_mm256_loadu_si256(bsums.as_ptr() as *const __m256i), _mm256_set1_epi16(1));
+    _mm256_mullo_epi32(pair, mins)
+}
+
+#[inline]
+#[allow(dead_code)]
 fn scale_min_k4(j: usize, q: &[u8]) -> (i16, i16) {
     if j < 4 {
         ((q[j] & 63) as i16, (q[j + 4] & 63) as i16)
@@ -128,21 +153,17 @@ fn scale_min_k4(j: usize, q: &[u8]) -> (i16, i16) {
 unsafe fn q4_k<const N: usize>(row: &[u8], acts: &[&Act], out: &mut [f32]) {
     let n = N;
     let mut acc = [_mm256_setzero_ps(); N];
-    let mut accm = [0f32; N];
     let low = _mm256_set1_epi8(0x0f);
     for (i, b) in row.chunks_exact(144).enumerate() {
         let (d, dmin) = (f16(b, 0), f16(b, 2));
-        let scales = &b[4..16];
-        let mut sc = [(0i16, 0i16); 8];
-        for (j, s) in sc.iter_mut().enumerate() {
-            *s = scale_min_k4(j, scales);
-        }
+        let u = k4_scales(&b[4..16]);
+        let sc = (u[0] as u64 | (u[1] as u64) << 32).to_le_bytes();
         let mut sumi = [_mm256_setzero_si256(); N];
         for j in 0..4 {
             let q = loadb(&b[16 + 32 * j..16 + 32 * j + 32]);
             let ql = _mm256_and_si256(q, low);
             let qh = _mm256_and_si256(_mm256_srli_epi16(q, 4), low);
-            let (s1, s2) = (_mm256_set1_epi16(sc[2 * j].0), _mm256_set1_epi16(sc[2 * j + 1].0));
+            let (s1, s2) = (_mm256_set1_epi16(sc[2 * j] as i16), _mm256_set1_epi16(sc[2 * j + 1] as i16));
             for k in 0..n {
                 let y = &acts[k].q256.get_unchecked(i).qs;
                 let pl = _mm256_madd_epi16(_mm256_maddubs_epi16(ql, load(&y[64 * j..])), s1);
@@ -152,16 +173,12 @@ unsafe fn q4_k<const N: usize>(row: &[u8], acts: &[&Act], out: &mut [f32]) {
         }
         for k in 0..n {
             let yb = acts[k].q256.get_unchecked(i);
-            let mut summ = 0i32;
-            for j in 0..8 {
-                summ += sc[j].1 as i32 * (yb.bsums[2 * j] as i32 + yb.bsums[2 * j + 1] as i32);
-            }
             acc[k] = _mm256_fmadd_ps(_mm256_set1_ps(d * yb.d), _mm256_cvtepi32_ps(sumi[k]), acc[k]);
-            accm[k] -= dmin * yb.d * summ as f32;
+            acc[k] = _mm256_fnmadd_ps(_mm256_set1_ps(dmin * yb.d), _mm256_cvtepi32_ps(k4_min_terms(&u, &yb.bsums)), acc[k]);
         }
     }
     for k in 0..n {
-        out[k] = hsum(acc[k]) + accm[k];
+        out[k] = hsum(acc[k]);
     }
 }
 
@@ -169,17 +186,14 @@ unsafe fn q4_k<const N: usize>(row: &[u8], acts: &[&Act], out: &mut [f32]) {
 unsafe fn q5_k<const N: usize>(row: &[u8], acts: &[&Act], out: &mut [f32]) {
     let n = N;
     let mut acc = [_mm256_setzero_ps(); N];
-    let mut accm = [0f32; N];
     let low = _mm256_set1_epi8(0x0f);
     let one = _mm256_set1_epi8(1);
     for (i, b) in row.chunks_exact(176).enumerate() {
         let (d, dmin) = (f16(b, 0), f16(b, 2));
         let scales = &b[4..16];
         let hbits = loadb(&b[16..48]);
-        let mut sc = [(0i16, 0i16); 8];
-        for (j, s) in sc.iter_mut().enumerate() {
-            *s = scale_min_k4(j, scales);
-        }
+        let u = k4_scales(scales);
+        let sc = (u[0] as u64 | (u[1] as u64) << 32).to_le_bytes();
         let mut sumi = [_mm256_setzero_si256(); N];
         for j in 0..4 {
             let q = loadb(&b[48 + 32 * j..48 + 32 * j + 32]);
@@ -189,7 +203,7 @@ unsafe fn q5_k<const N: usize>(row: &[u8], acts: &[&Act], out: &mut [f32]) {
             let hh = _mm256_slli_epi16(_mm256_and_si256(_mm256_srl_epi16(hbits, sh_hi), one), 4);
             let ql = _mm256_or_si256(_mm256_and_si256(q, low), hl);
             let qh = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q, 4), low), hh);
-            let (s1, s2) = (_mm256_set1_epi16(sc[2 * j].0), _mm256_set1_epi16(sc[2 * j + 1].0));
+            let (s1, s2) = (_mm256_set1_epi16(sc[2 * j] as i16), _mm256_set1_epi16(sc[2 * j + 1] as i16));
             for k in 0..n {
                 let y = &acts[k].q256.get_unchecked(i).qs;
                 let pl = _mm256_madd_epi16(_mm256_maddubs_epi16(ql, load(&y[64 * j..])), s1);
@@ -199,16 +213,12 @@ unsafe fn q5_k<const N: usize>(row: &[u8], acts: &[&Act], out: &mut [f32]) {
         }
         for k in 0..n {
             let yb = acts[k].q256.get_unchecked(i);
-            let mut summ = 0i32;
-            for j in 0..8 {
-                summ += sc[j].1 as i32 * (yb.bsums[2 * j] as i32 + yb.bsums[2 * j + 1] as i32);
-            }
             acc[k] = _mm256_fmadd_ps(_mm256_set1_ps(d * yb.d), _mm256_cvtepi32_ps(sumi[k]), acc[k]);
-            accm[k] -= dmin * yb.d * summ as f32;
+            acc[k] = _mm256_fnmadd_ps(_mm256_set1_ps(dmin * yb.d), _mm256_cvtepi32_ps(k4_min_terms(&u, &yb.bsums)), acc[k]);
         }
     }
     for k in 0..n {
-        out[k] = hsum(acc[k]) + accm[k];
+        out[k] = hsum(acc[k]);
     }
 }
 
@@ -216,7 +226,6 @@ unsafe fn q5_k<const N: usize>(row: &[u8], acts: &[&Act], out: &mut [f32]) {
 unsafe fn q6_k<const N: usize>(row: &[u8], acts: &[&Act], out: &mut [f32]) {
     let n = N;
     let mut acc = [_mm256_setzero_ps(); N];
-    let mut accm = [0f32; N];
     let low = _mm256_set1_epi8(0x0f);
     let m03 = _mm256_set1_epi8(0x03);
     let m0c = _mm256_set1_epi8(0x0c);
@@ -246,18 +255,16 @@ unsafe fn q6_k<const N: usize>(row: &[u8], acts: &[&Act], out: &mut [f32]) {
                 }
             }
         }
+        let sc16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(b[192..208].as_ptr() as *const __m128i));
         for k in 0..n {
             let yb = acts[k].q256.get_unchecked(i);
             // the values were stored +32: take 32 * sum(scale * y) back off
-            let mut corr = 0i32;
-            for s in 0..16 {
-                corr += sc[s] as i32 * yb.bsums[s] as i32;
-            }
+            let corr = _mm256_madd_epi16(sc16, _mm256_loadu_si256(yb.bsums.as_ptr() as *const __m256i));
             acc[k] = _mm256_fmadd_ps(_mm256_set1_ps(d * yb.d), _mm256_cvtepi32_ps(sumi[k]), acc[k]);
-            accm[k] -= d * yb.d * 32.0 * corr as f32;
+            acc[k] = _mm256_fnmadd_ps(_mm256_set1_ps(d * yb.d * 32.0), _mm256_cvtepi32_ps(corr), acc[k]);
         }
     }
     for k in 0..n {
-        out[k] = hsum(acc[k]) + accm[k];
+        out[k] = hsum(acc[k]);
     }
 }
