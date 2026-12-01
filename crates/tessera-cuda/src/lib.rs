@@ -16,6 +16,8 @@ type CuDevPtr = u64;
 
 /// PTX built from kernels/matvec.cu (empty when this build had neither nvcc nor the checked-in PTX).
 pub const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/matvec.ptx"));
+/// Tensor-core kernels (kernels/gemm.cu, compute_70); empty when not built.
+pub const GEMM_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/gemm.ptx"));
 
 macro_rules! api {
     ($($name:ident : fn($($arg:ty),*);)*) => {
@@ -134,6 +136,11 @@ pub struct Cuda {
     quantize: Option<CuFunction>,
     /// device scratch for the 8-bit activation (capacity in values)
     q8: Mutex<(u64, u64, usize)>,
+    /// tensor cores: unpack-to-f16 kernels per format, to_f16, gemm_f16; scratch (w f16, x f16) with capacities
+    deq: Vec<(GgmlType, CuFunction)>,
+    to_f16: Option<CuFunction>,
+    gemm: Option<CuFunction>,
+    f16s: Mutex<(u64, usize, u64, usize)>,
     ops: Vec<(&'static str, CuFunction)>,
     name: String,
     total: usize,
@@ -228,6 +235,26 @@ impl Cuda {
                     }
                 }
             }
+            // tensor cores (Volta and newer): a second module; older GPUs can't load it and keep the plain kernels
+            let (mut deq, mut to_f16, mut gemm) = (Vec::new(), None, None);
+            if !GEMM_PTX.trim().is_empty() && std::env::var_os("TESSERA_CUDA_NO_TC").is_none() {
+                let src = std::ffi::CString::new(GEMM_PTX).map_err(|_| "PTX contains a zero byte")?;
+                let mut gm = std::ptr::null_mut();
+                if (api.cuModuleLoadData)(&mut gm, src.as_ptr() as *const c_void) == 0 {
+                    let g2 = |k: &str| {
+                        let mut f = std::ptr::null_mut();
+                        let kn = std::ffi::CString::new(k).unwrap();
+                        ((api.cuModuleGetFunction)(&mut f, gm, kn.as_ptr()) == 0).then_some(f)
+                    };
+                    for (ty, k) in [(GgmlType::Q8_0, "deq_q8_0"), (GgmlType::Q4_0, "deq_q4_0"), (GgmlType::Q4K, "deq_q4_k"), (GgmlType::Q5K, "deq_q5_k"), (GgmlType::Q6K, "deq_q6_k"), (GgmlType::F16, "deq_f16"), (GgmlType::F32, "deq_f32")] {
+                        if let Some(f) = g2(k) {
+                            deq.push((ty, f));
+                        }
+                    }
+                    to_f16 = g2("to_f16");
+                    gemm = g2("gemm_f16");
+                }
+            }
             // whole-layer kernels: optional, older PTX may not have them
             let mut ops = Vec::new();
             for k in ["rms_norm", "rope", "attention", "add", "add_bias", "glu", "store_kv"] {
@@ -248,6 +275,10 @@ impl Cuda {
                 dp4a,
                 quantize,
                 q8: Mutex::new((0, 0, 0)),
+                deq,
+                to_f16,
+                gemm,
+                f16s: Mutex::new((0, 0, 0, 0)),
                 ops,
                 name,
                 total,
@@ -323,6 +354,29 @@ impl Cuda {
     fn launch_matmul(&self, w: DevMat, ty: GgmlType, rows: usize, cols: usize, x: u64, y: u64, nb: usize) -> Result<(), String> {
         const WARPS: u32 = 4;
         let gx = (rows as u32).div_ceil(WARPS);
+        // a batch of 16+ tokens: unpack W to f16 once, tensor cores multiply (prompt processing)
+        if nb >= 16 && rows % 16 == 0 && cols % 16 == 0 && rows <= 65535 {
+            if let (Some(dq), Some(tf), Some(gm)) = (self.deq.iter().find(|(t, _)| *t == ty).map(|(_, f)| *f), self.to_f16, self.gemm) {
+                let nbp = nb.div_ceil(16) * 16;
+                let mut sc = self.f16s.lock().unwrap_or_else(|e| e.into_inner());
+                // grow without freeing (queued or recorded work may still use the old buffers)
+                if sc.1 < rows * cols {
+                    sc.1 = rows * cols;
+                    sc.0 = self.alloc(sc.1 * 2)?;
+                }
+                if sc.3 < nbp * cols {
+                    sc.3 = nbp * cols;
+                    sc.2 = self.alloc(sc.3 * 2)?;
+                }
+                let (wf, xf) = (sc.0, sc.2);
+                drop(sc);
+                self.launch(dq, ((cols as u32).div_ceil(256), rows as u32), 256, Args::new().p(self.base(w)).p(wf).i(rows as i32).i(cols as i32))?;
+                let total = nbp * cols;
+                self.launch(tf, ((total as u32).div_ceil(256), 1), 256, Args::new().p(x).p(xf).i((nb * cols) as i32).i(total as i32))?;
+                let a = Args::new().p(wf).p(xf).p(y).i(rows as i32).i(cols as i32).i(nbp as i32).i(nb as i32);
+                return self.launch(gm, ((rows as u32).div_ceil(64), (nbp as u32).div_ceil(64)), 128, a);
+            }
+        }
         // one token on a format with a dp4a kernel: 8-bit activation, integer dot products
         if nb == 1 && cols % 32 == 0 {
             if let (Some(q), Some(f)) = (self.quantize, self.dp4a.iter().find(|(t, _)| *t == ty).map(|(_, f)| *f)) {

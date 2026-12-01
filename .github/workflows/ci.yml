@@ -98,13 +98,17 @@ jobs:
           nvcc --version | tail -2
       - name: compile the kernels to PTX
         run: |
-          nvcc -ptx -O3 -arch=compute_61 -allow-unsupported-compiler crates/tessera-cuda/kernels/matvec.cu -o matvec.ptx
-          echo "$(grep -c '^.visible .entry' matvec.ptx) kernels, $(wc -c < matvec.ptx) bytes"
-          if cmp -s matvec.ptx crates/tessera-cuda/kernels/matvec.ptx; then echo "checked-in PTX is current"; else echo "::warning::crates/tessera-cuda/kernels/matvec.ptx is out of date"; fi
+          mkdir -p ptx
+          nvcc -ptx -O3 -arch=compute_61 -allow-unsupported-compiler crates/tessera-cuda/kernels/matvec.cu -o ptx/matvec.ptx
+          nvcc -ptx -O3 -arch=compute_70 -allow-unsupported-compiler crates/tessera-cuda/kernels/gemm.cu -o ptx/gemm.ptx
+          for f in matvec gemm; do
+            echo "$f: $(grep -c '^.visible .entry' ptx/$f.ptx) kernels"
+            cmp -s ptx/$f.ptx crates/tessera-cuda/kernels/$f.ptx || echo "::warning::crates/tessera-cuda/kernels/$f.ptx is out of date"
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: matvec-ptx
-          path: matvec.ptx
+          name: cuda-ptx
+          path: ptx
           retention-days: 7
 
   # Vulkan kernels: built with glslc and checked on Mesa's software Vulkan (lavapipe) against the CPU.
