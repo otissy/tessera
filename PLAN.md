@@ -39,6 +39,13 @@ We pool devices into one engine: PC + laptop + server (+ phone later) run one mo
   background servers as freely.
 Build after step 5 (it reuses the CPU/GPU/SSD placement planner: a remote device is just another tier).
 
+## Self-tuning and fallback (user 2026-12-01)
+- `tessera tune` (built): Harness 2's idea applied to speed: try setups on this machine (threads for prompt and
+  for generation, tokens per weight pass, batch), keep the fastest, remember per CPU + model, used automatically.
+  Next knobs: kernel variants, CPU/GPU split, KV cache type, drafter choice for speculative decoding.
+- Provider fallback (from magpie): one OpenAI/Anthropic/Ollama-compatible endpoint that serves locally and can
+  fall back to another engine or a cloud plan when the local model is busy or too small.
+
 ## Speed features, in order of payoff (research 2-speed.md)
 | # | Feature | CPU | GPU | Expected |
 |---|---|---|---|---|
