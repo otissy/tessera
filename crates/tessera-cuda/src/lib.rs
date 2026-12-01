@@ -50,6 +50,7 @@ api! {
     cuMemAlloc_v2: fn(*mut CuDevPtr, usize);
     cuMemFree_v2: fn(CuDevPtr);
     cuMemcpyHtoD_v2: fn(CuDevPtr, *const c_void, usize);
+    cuMemcpyHtoDAsync_v2: fn(CuDevPtr, *const c_void, usize, *mut c_void);
     cuMemcpyDtoH_v2: fn(*mut c_void, CuDevPtr, usize);
     cuLaunchKernel: fn(CuFunction, u32, u32, u32, u32, u32, u32, u32, *mut c_void, *mut *mut c_void, *mut *mut c_void);
     cuGetErrorName: fn(CuResult, *mut *const c_char);
@@ -786,6 +787,14 @@ impl Cuda {
         Ok(())
     }
 
+    /// Copy to the GPU on this backend's stream, so the copy is ordered with the kernels around it. (The plain
+    /// copy runs on the legacy default stream, which the non-blocking kernel stream does not wait for: a kernel
+    /// could read the buffer before the copy landed.) From pageable memory the source is staged before this
+    /// returns, so the caller may reuse it.
+    fn h2d(&self, dst: u64, src: *const c_void, bytes: usize) -> Result<(), String> {
+        self.check(unsafe { (self.api.cuMemcpyHtoDAsync_v2)(dst, src, bytes, self.stream) }, "copying to the GPU")
+    }
+
     fn sync(&self) -> Result<(), String> {
         self.check(unsafe { (self.api.cuStreamSynchronize)(self.stream) }, "cuStreamSynchronize")
     }
@@ -804,7 +813,7 @@ impl Graph for Cuda {
     fn write(&self, d: DevF, x: &[f32]) -> Result<(), String> {
         *self.q8_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.q8_y.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.check(unsafe { (self.api.cuMemcpyHtoD_v2)(d, x.as_ptr() as *const c_void, x.len() * 4) }, "copying to the GPU")
+        self.h2d(d, x.as_ptr() as *const c_void, x.len() * 4)
     }
 
     fn read(&self, d: DevF, out: &mut [f32]) -> Result<(), String> {
@@ -1207,7 +1216,7 @@ impl Graph for Cuda {
     fn set_pos(&self, pos: usize) -> Result<(), String> {
         let v = pos as i32;
         // the stream is idle here (the last pass ended with a read)
-        self.check(unsafe { (self.api.cuMemcpyHtoD_v2)(self.pos_dev, &v as *const i32 as *const c_void, 4) }, "copying to the GPU")?;
+        self.h2d(self.pos_dev, &v as *const i32 as *const c_void, 4)?;
         self.pos_now.store(pos as i64, Ordering::Relaxed);
         Ok(())
     }
@@ -1318,7 +1327,8 @@ impl Backend for Cuda {
     fn upload(&self, bytes: &[u8]) -> Result<usize, String> {
         self.current()?;
         let p = self.alloc(bytes.len())?;
-        self.check(unsafe { (self.api.cuMemcpyHtoD_v2)(p, bytes.as_ptr() as *const c_void, bytes.len()) }, "copying weights to the GPU")?;
+        self.h2d(p, bytes.as_ptr() as *const c_void, bytes.len())?;
+        self.sync()?;
         let mut bufs = self.bufs.lock().unwrap_or_else(|e| e.into_inner());
         bufs.push((p, bytes.len()));
         Ok(bufs.len() - 1)
@@ -1348,7 +1358,7 @@ impl Backend for Cuda {
             s.y_cap = yb;
         }
         *self.q8_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.check(unsafe { (self.api.cuMemcpyHtoD_v2)(s.x, x.as_ptr() as *const c_void, xb) }, "copying activations")?;
+        self.h2d(s.x, x.as_ptr() as *const c_void, xb)?;
         self.launch_matmul(w, ty, rows, cols, s.x, s.y, nb)?;
         self.sync()?;
         self.check(unsafe { (self.api.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, s.y, yb) }, "copying results back")?;
