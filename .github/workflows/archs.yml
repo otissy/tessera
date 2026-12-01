@@ -24,6 +24,7 @@ jobs:
           - { arch: granite, url: "ibm-granite/granite-3.3-2b-instruct-GGUF/resolve/main/granite-3.3-2b-instruct-Q4_K_M.gguf" }
           - { arch: olmo2, url: "allenai/OLMo-2-0425-1B-Instruct-GGUF/resolve/main/OLMo-2-0425-1B-Instruct-Q4_K_M.gguf" }
           - { arch: smollm3, url: "ggml-org/SmolLM3-3B-GGUF/resolve/main/SmolLM3-Q4_K_M.gguf" }
+          - { arch: qwen35, url: "ggml-org/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q8_0.gguf" }
     env:
       LLAMA_BUILD: b12870
     name: parity ${{ matrix.arch }}

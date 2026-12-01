@@ -13,7 +13,7 @@ use tessera_cpu::ops::{self, QMatrix};
 use tessera_cpu::pool::SharedMut;
 use tessera_cpu::qdot::Act;
 use tessera_cpu::quant;
-use tessera_gguf::{Endian, GgmlType, Gguf};
+use tessera_gguf::{Endian, GgmlType, Gguf, Value};
 use tessera_tokenizer::Tokenizer;
 
 pub use mmap::Mmap;
@@ -30,9 +30,11 @@ pub enum Arch {
     Granite,
     Olmo2,
     SmolLM3,
+    /// Qwen 3.5: gated delta-net (linear attention) layers with a full-attention layer every 4th
+    Qwen35,
 }
 
-pub const SUPPORTED: &str = "llama (incl. Mixtral-style MoE), qwen2, qwen3, qwen3moe, gemma2, gemma3, phi3, granite, olmo2, smollm3";
+pub const SUPPORTED: &str = "llama (incl. Mixtral-style MoE), qwen2, qwen3, qwen3moe, qwen35, gemma2, gemma3, phi3, granite, olmo2, smollm3";
 
 impl Arch {
     fn from_name(s: &str) -> Option<Arch> {
@@ -47,6 +49,7 @@ impl Arch {
             "granite" => Arch::Granite,
             "olmo2" => Arch::Olmo2,
             "smollm3" => Arch::SmolLM3,
+            "qwen35" => Arch::Qwen35,
             _ => return None,
         })
     }
@@ -80,6 +83,32 @@ pub struct HParams {
     pub rope_pos_scale: f32,
     /// rotated values are multiplied by this (`rope.scaling.attn_factor`: Phi-3/4 LongRoPE), else 1
     pub rope_mscale: f32,
+    /// gated delta-net sizes (Qwen 3.5)
+    pub ssm: Option<Ssm>,
+}
+
+/// Sizes of the gated delta-net layers: a causal conv of `d_conv` taps over q, k and v, then per value head a
+/// `d_state` x `d_state` state updated with the delta rule.
+#[derive(Debug, Clone, Copy)]
+pub struct Ssm {
+    pub d_conv: usize,
+    /// value heads x value head size
+    pub d_inner: usize,
+    /// key (and value) head size
+    pub d_state: usize,
+    /// key heads
+    pub n_group: usize,
+    /// value heads
+    pub dt_rank: usize,
+}
+
+impl Ssm {
+    fn key_dim(&self) -> usize {
+        self.n_group * self.d_state
+    }
+    fn conv_dim(&self) -> usize {
+        2 * self.key_dim() + self.d_inner
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -135,6 +164,28 @@ struct Layer {
     swa: bool,
     /// rotary embedding on this layer (SmolLM3 skips every 4th)
     rope: bool,
+    /// the Q product gives a query and a gate per head (Qwen 3.5): attention output *= sigmoid(gate)
+    gate_q: bool,
+    /// a gated delta-net layer instead of attention (then wq..wo are not used)
+    gdn: Option<Gdn>,
+}
+
+/// Weights of one gated delta-net layer.
+struct Gdn {
+    /// conv channels: q, k, v
+    qkv: TRef,
+    /// output gate
+    z: TRef,
+    beta: TRef,
+    alpha: TRef,
+    /// depthwise causal conv taps: conv[channel * d_conv + tap]
+    conv: Vec<f32>,
+    dt_bias: Vec<f32>,
+    /// -exp(A_log)
+    a: Vec<f32>,
+    /// RMS norm weights of one value head
+    norm: Vec<f32>,
+    out: TRef,
 }
 
 pub struct Model {
@@ -223,7 +274,8 @@ impl Model {
         let f = |k: &str| gguf.arch_key(k).and_then(|v| v.as_f64()).map(|v| v as f32);
         let need = |k: &str| u(k).ok_or_else(|| format!("the file has no {arch_name}.{k}"));
         let n_embd = need("embedding_length")?;
-        let n_layer = need("block_count")?;
+        // MTP / next-token blocks come after the trunk and are not part of the forward pass
+        let n_layer = need("block_count")? - u("nextn_predict_layers").unwrap_or(0);
         let n_head = need("attention.head_count")?;
         let n_head_kv = u("attention.head_count_kv").unwrap_or(n_head);
         let head_dim = u("attention.key_length").unwrap_or(n_embd / n_head);
@@ -265,7 +317,32 @@ impl Model {
             rope_base_swa: f("rope.freq_base_swa").unwrap_or(if arch == Arch::Gemma3 { 10000.0 } else { f("rope.freq_base").unwrap_or(10000.0) }),
             rope_pos_scale,
             rope_mscale: f("rope.scaling.attn_factor").unwrap_or(1.0),
+            ssm: if arch == Arch::Qwen35 {
+                Some(Ssm {
+                    d_conv: need("ssm.conv_kernel")?,
+                    d_inner: need("ssm.inner_size")?,
+                    d_state: need("ssm.state_size")?,
+                    n_group: need("ssm.group_count")?,
+                    dt_rank: need("ssm.time_step_rank")?,
+                })
+            } else {
+                None
+            },
         };
+        // which layers are gated delta-net layers: a bool array, or every layer but each `full_attention_interval`th
+        let recurrent: Vec<bool> = match (hp.ssm, gguf.arch_key("attention.recurrent_layers").and_then(Value::as_array)) {
+            (None, _) => vec![false; n_layer],
+            (Some(_), Some(a)) => (0..n_layer).map(|i| a.get(i).is_some_and(|v| v.as_bool().unwrap_or_else(|| v.as_u64().unwrap_or(0) != 0))).collect(),
+            (Some(_), None) => {
+                let every = u("full_attention_interval").unwrap_or(4).max(1);
+                (0..n_layer).map(|i| (i + 1) % every != 0).collect()
+            }
+        };
+        if let Some(ss) = hp.ssm {
+            if ss.d_inner != ss.dt_rank * ss.d_state || ss.dt_rank % ss.n_group.max(1) != 0 || ss.d_conv < 2 {
+                return Err(format!("unexpected gated delta-net sizes: {ss:?}"));
+            }
+        }
         let q_dim = n_head * head_dim;
         let kv_dim = n_head_kv * head_dim;
         // sliding-window layers: (i % p) < p - 1 (Gemma 3: 5 of 6, Gemma 2: every other, OLMo 3: 3 of 4)
@@ -307,15 +384,52 @@ impl Model {
                 }
                 Ffn::Dense { gate, up, down }
             };
+            let gate_q = arch == Arch::Qwen35;
+            let gdn = if recurrent[i] {
+                let ss = hp.ssm.expect("ssm sizes");
+                let (conv_dim, nv) = (ss.conv_dim(), ss.dt_rank);
+                let (qkv, z) = if gguf.tensor(&t("attn_qkv_gate.weight")).is_some() {
+                    let both = m.mat(&t("attn_qkv_gate.weight"), conv_dim + ss.d_inner, n_embd)?;
+                    (both.rows_range(0, conv_dim), both.rows_range(conv_dim, ss.d_inner))
+                } else {
+                    (m.mat(&t("attn_qkv.weight"), conv_dim, n_embd)?, m.mat(&t("attn_gate.weight"), ss.d_inner, n_embd)?)
+                };
+                let (beta, alpha) = if gguf.tensor(&t("ssm_beta_alpha.weight")).is_some() {
+                    let both = m.mat(&t("ssm_beta_alpha.weight"), 2 * nv, n_embd)?;
+                    (both.rows_range(0, nv), both.rows_range(nv, nv))
+                } else {
+                    (m.mat(&t("ssm_beta.weight"), nv, n_embd)?, m.mat(&t("ssm_alpha.weight"), nv, n_embd)?)
+                };
+                Some(Gdn {
+                    qkv,
+                    z,
+                    beta,
+                    alpha,
+                    conv: m.vec(&t("ssm_conv1d.weight"), ss.d_conv * conv_dim)?,
+                    dt_bias: m.vec(&t("ssm_dt.bias"), nv)?,
+                    a: m.vec(&t("ssm_a"), nv)?,
+                    norm: m.vec(&t("ssm_norm.weight"), ss.d_state)?,
+                    out: m.mat(&t("ssm_out.weight"), n_embd, ss.d_inner)?,
+                })
+            } else {
+                None
+            };
             // Q, K and V in one tensor (Phi-3)
-            let (wq, wk, wv) = if gguf.tensor(&t("attn_qkv.weight")).is_some() {
+            let (wq, wk, wv) = if let Some(g) = &gdn {
+                // not used by delta-net layers
+                (g.out, g.out, g.out)
+            } else if gate_q {
+                (m.mat(&t("attn_q.weight"), 2 * q_dim, n_embd)?, m.mat(&t("attn_k.weight"), kv_dim, n_embd)?, m.mat(&t("attn_v.weight"), kv_dim, n_embd)?)
+            } else if gguf.tensor(&t("attn_qkv.weight")).is_some() {
                 let qkv = m.mat(&t("attn_qkv.weight"), q_dim + 2 * kv_dim, n_embd)?;
                 (qkv.rows_range(0, q_dim), qkv.rows_range(q_dim, kv_dim), qkv.rows_range(q_dim + kv_dim, kv_dim))
             } else {
                 (m.mat(&t("attn_q.weight"), q_dim, n_embd)?, m.mat(&t("attn_k.weight"), kv_dim, n_embd)?, m.mat(&t("attn_v.weight"), kv_dim, n_embd)?)
             };
             let attn_norm = m.opt_vec(&t("attn_norm.weight"), n_embd)?;
-            let ffn_norm = m.opt_vec(&t("ffn_norm.weight"), n_embd)?;
+            // Qwen 3.5 names its pre-FFN norm post_attention_norm
+            let post_is_ffn_norm = arch == Arch::Qwen35;
+            let ffn_norm = if post_is_ffn_norm { m.opt_vec(&t("post_attention_norm.weight"), n_embd)? } else { m.opt_vec(&t("ffn_norm.weight"), n_embd)? };
             if arch != Arch::Olmo2 && (attn_norm.is_none() || ffn_norm.is_none()) {
                 return Err(format!("layer {i} has no attn_norm / ffn_norm"));
             }
@@ -327,19 +441,21 @@ impl Model {
                 wq,
                 wk,
                 wv,
-                wo: m.mat(&t("attn_output.weight"), n_embd, q_dim)?,
+                wo: if let Some(g) = &gdn { g.out } else { m.mat(&t("attn_output.weight"), n_embd, q_dim)? },
                 bq: m.opt_vec(&t("attn_q.bias"), q_dim)?,
                 bk: m.opt_vec(&t("attn_k.bias"), kv_dim)?,
                 bv: m.opt_vec(&t("attn_v.bias"), kv_dim)?,
                 q_norm: m.opt_vec(&t("attn_q_norm.weight"), if full { q_dim } else { head_dim })?,
                 k_norm: m.opt_vec(&t("attn_k_norm.weight"), if full { kv_dim } else { head_dim })?,
-                attn_post_norm: m.opt_vec(&t("post_attention_norm.weight"), n_embd)?,
+                attn_post_norm: if post_is_ffn_norm { None } else { m.opt_vec(&t("post_attention_norm.weight"), n_embd)? },
                 ffn_norm,
                 ffn_post_norm: m.opt_vec(&t("post_ffw_norm.weight"), n_embd)?,
                 ffn,
                 bo: m.opt_vec(&t("attn_output.bias"), n_embd)?,
                 swa: hp.window.is_some() && (i % swa_pattern) < swa_pattern - 1,
                 rope: arch != Arch::SmolLM3 || (i + 1) % 4 != 0,
+                gate_q,
+                gdn,
             });
             if full {
                 qk_norm_full = true;
@@ -406,6 +522,10 @@ impl Model {
 
     /// Upload weights to the GPU while they fit (leaving room for the GPU's own needs).
     fn place(&mut self, g: Arc<dyn Backend>) -> Result<()> {
+        if self.layers.iter().any(|l| l.gdn.is_some() || l.gate_q) {
+            eprintln!("tessera: gated delta-net models run on the CPU for now");
+            return Ok(());
+        }
         const RESERVE: u64 = 400 << 20;
         let mut free = g.free_memory().saturating_sub(RESERVE);
         let fits = |t: &TRef, free: u64| g.supports(t.ty) && (t.len as u64) <= free;
@@ -585,8 +705,24 @@ pub struct Session<'m> {
     pub batch: usize,
     k_cache: Vec<Vec<f32>>,
     v_cache: Vec<Vec<f32>>,
+    /// gated delta-net layers: conv history and state
+    rec: Vec<Option<Rec>>,
     logits: Vec<f32>,
     gpu: Option<GpuSession>,
+}
+
+/// The running state of one gated delta-net layer.
+struct Rec {
+    /// the last d_conv - 1 inputs per channel: conv[channel * (d_conv - 1) + t], oldest first
+    conv: Vec<f32>,
+    /// per value head a d x d matrix, row j = column j of the state: s[(head * d + j) * d + i]
+    s: Vec<f32>,
+}
+
+impl Rec {
+    fn new(ss: &Ssm) -> Rec {
+        Rec { conv: vec![0.0; (ss.d_conv - 1) * ss.conv_dim()], s: vec![0.0; ss.dt_rank * ss.d_state * ss.d_state] }
+    }
 }
 
 /// Device buffers of a session running fully on the GPU (room for `cap` tokens per pass).
@@ -634,8 +770,9 @@ impl<'m> Session<'m> {
             n_ctx,
             pos: 0,
             batch: MAX_BATCH,
-            k_cache: (0..hp.n_layer).map(|l| vec![0.0; if l < gpu_n { 0 } else { n_ctx * kv_dim }]).collect(),
-            v_cache: (0..hp.n_layer).map(|l| vec![0.0; if l < gpu_n { 0 } else { n_ctx * kv_dim }]).collect(),
+            k_cache: (0..hp.n_layer).map(|l| vec![0.0; if l < gpu_n || m.layers[l].gdn.is_some() { 0 } else { n_ctx * kv_dim }]).collect(),
+            v_cache: (0..hp.n_layer).map(|l| vec![0.0; if l < gpu_n || m.layers[l].gdn.is_some() { 0 } else { n_ctx * kv_dim }]).collect(),
+            rec: m.layers.iter().map(|l| l.gdn.as_ref().and(hp.ssm.as_ref()).map(Rec::new)).collect(),
             logits: vec![0.0; hp.n_vocab],
         }
     }
@@ -711,6 +848,10 @@ impl<'m> Session<'m> {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+        for r in self.rec.iter_mut().flatten() {
+            r.conv.fill(0.0);
+            r.s.fill(0.0);
+        }
     }
 
     /// Feed one token; returns the logits for the token after it.
@@ -964,6 +1105,9 @@ impl<'m> Session<'m> {
         let mut xn = vec![0f32; ne];
         let mut acts: Vec<Act> = (0..nb).map(|_| Act::new(&[])).collect();
         let mut q = vec![0f32; nb * q_dim];
+        // gated Q (Qwen 3.5): the product gives query and gate interleaved per head
+        let mut qg = if m.layers.iter().any(|l| l.gate_q) { vec![0f32; 2 * nb * q_dim] } else { Vec::new() };
+        let mut gate = vec![0f32; if qg.is_empty() { 0 } else { nb * q_dim }];
         let mut k = vec![0f32; nb * kv_dim];
         let mut v = vec![0f32; nb * kv_dim];
         let mut att = vec![0f32; nb * q_dim];
@@ -988,9 +1132,24 @@ impl<'m> Session<'m> {
             // attention
             set_acts(&x, layer.attn_norm.as_deref(), eps, ne, &mut acts);
             clock.lap("other");
+            if let Some(g) = &layer.gdn {
+                self.gdn_pass(l, g, &acts, &mut o)?;
+                clock.lap("delta-net");
+            } else {
             {
                 let refs: Vec<&Act> = acts.iter().collect();
-                m.mm(layer.wq, &refs, &mut q)?;
+                if layer.gate_q {
+                    m.mm(layer.wq, &refs, &mut qg)?;
+                    for (b, row) in qg.chunks_exact(2 * q_dim).enumerate() {
+                        for (h, pair) in row.chunks_exact(2 * hd).enumerate() {
+                            let at = b * q_dim + h * hd;
+                            q[at..at + hd].copy_from_slice(&pair[..hd]);
+                            gate[at..at + hd].copy_from_slice(&pair[hd..]);
+                        }
+                    }
+                } else {
+                    m.mm(layer.wq, &refs, &mut q)?;
+                }
                 m.mm(layer.wk, &refs, &mut k)?;
                 m.mm(layer.wv, &refs, &mut v)?;
             }
@@ -1056,10 +1215,16 @@ impl<'m> Session<'m> {
                 });
             }
             clock.lap("attention");
+            if layer.gate_q {
+                for (a, g) in att.iter_mut().zip(&gate) {
+                    *a /= 1.0 + (-g).exp();
+                }
+            }
             set_acts(&att, None, 0.0, q_dim, &mut acts);
             clock.lap("other");
             m.mm(layer.wo, &acts.iter().collect::<Vec<_>>(), &mut o)?;
             clock.lap("matmul o");
+            }
             if let Some(bo) = &layer.bo {
                 o.chunks_exact_mut(ne).for_each(|r| add(r, Some(&bo[..])));
             }
@@ -1134,6 +1299,90 @@ impl<'m> Session<'m> {
         }
         let refs: Vec<&Act> = hs.iter().collect();
         m.mm(down, &refs, out)
+    }
+
+    /// One gated delta-net layer for the batch (tokens in order; heads in parallel): out[b] = the layer's output for
+    /// token b (before the residual add). Same arithmetic as ggml's gated_delta_net.
+    fn gdn_pass(&mut self, l: usize, g: &Gdn, acts: &[Act], out: &mut [f32]) -> std::result::Result<(), String> {
+        let m = self.m;
+        let hp = &m.hp;
+        let ss = hp.ssm.ok_or("no delta-net sizes")?;
+        let nb = acts.len();
+        let (d, nk, nv, kc) = (ss.d_state, ss.n_group, ss.dt_rank, ss.d_conv);
+        let (key_dim, vdim, conv_dim) = (ss.key_dim(), ss.d_inner, ss.conv_dim());
+        let refs: Vec<&Act> = acts.iter().collect();
+        let mut qkv = vec![0f32; nb * conv_dim];
+        let mut z = vec![0f32; nb * vdim];
+        let mut beta = vec![0f32; nb * nv];
+        let mut alpha = vec![0f32; nb * nv];
+        m.mm(g.qkv, &refs, &mut qkv)?;
+        m.mm(g.z, &refs, &mut z)?;
+        m.mm(g.beta, &refs, &mut beta)?;
+        m.mm(g.alpha, &refs, &mut alpha)?;
+        let rec = self.rec[l].as_mut().ok_or("no delta-net state")?;
+        let mut y = vec![0f32; nb * vdim];
+        let scale = 1.0 / (d as f32).sqrt();
+        let eps = hp.eps;
+        let pool = tessera_cpu::pool::global();
+        for b in 0..nb {
+            // causal depthwise conv over [the last kc-1 inputs | this one], then SiLU
+            let xin = &mut qkv[b * conv_dim..(b + 1) * conv_dim];
+            for (c, xc) in xin.iter_mut().enumerate() {
+                let w = &g.conv[c * kc..(c + 1) * kc];
+                let st = &mut rec.conv[c * (kc - 1)..(c + 1) * (kc - 1)];
+                let mut acc = *xc * w[kc - 1];
+                for (sv, wv) in st.iter().zip(w) {
+                    acc += sv * wv;
+                }
+                st.copy_within(1.., 0);
+                st[kc - 2] = *xc;
+                *xc = ops::silu(acc);
+            }
+            // q and k: L2-normalised per head
+            for h in xin[..2 * key_dim].chunks_exact_mut(d) {
+                let n = (h.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
+                h.iter_mut().for_each(|v| *v /= n);
+            }
+            let (q, rest) = xin.split_at(key_dim);
+            let (k, v) = rest.split_at(key_dim);
+            let (bb, ab) = (&beta[b * nv..(b + 1) * nv], &alpha[b * nv..(b + 1) * nv]);
+            let (ssh, ysh) = (SharedMut::new(&mut rec.s), SharedMut::new(&mut y));
+            pool.run(nv, &|h| {
+                let kh = h % nk;
+                let (qh, kh, vh) = (&q[kh * d..(kh + 1) * d], &k[kh * d..(kh + 1) * d], &v[h * d..(h + 1) * d]);
+                let bt = 1.0 / (1.0 + (-bb[h]).exp());
+                let x = ab[h] + g.dt_bias[h];
+                let softplus = if x > 20.0 { x } else { x.exp().ln_1p() };
+                let decay = (softplus * g.a[h]).exp();
+                // SAFETY: head h owns its state rows and its output slice
+                let s = unsafe { ssh.slice(h * d * d, d * d) };
+                let yh = unsafe { ysh.slice(b * vdim + h * d, d) };
+                for (j, row) in s.chunks_exact_mut(d).enumerate() {
+                    let mut sk = 0.0;
+                    for (r, kv) in row.iter_mut().zip(kh) {
+                        *r *= decay;
+                        sk += *r * kv;
+                    }
+                    let delta = (vh[j] - sk) * bt;
+                    let mut o = 0.0;
+                    for ((r, kv), qv) in row.iter_mut().zip(kh).zip(qh) {
+                        *r += delta * kv;
+                        o += *r * qv;
+                    }
+                    yh[j] = o * scale;
+                }
+            });
+        }
+        // gated RMS norm per value head: norm(y) * silu(z)
+        for (yh, zh) in y.chunks_exact_mut(d).zip(z.chunks_exact(d)) {
+            ops::rms_norm_inplace(yh, &g.norm, eps);
+            for (yv, zv) in yh.iter_mut().zip(zh) {
+                *yv *= ops::silu(*zv);
+            }
+        }
+        let mut ya: Vec<Act> = (0..nb).map(|_| Act::new(&[])).collect();
+        set_acts(&y, None, 0.0, vdim, &mut ya);
+        m.mm(g.out, &ya.iter().collect::<Vec<_>>(), out)
     }
 
     /// Mixture of experts: each token picks its top experts; tokens are grouped per expert so each expert's
