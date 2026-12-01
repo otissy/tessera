@@ -6,6 +6,8 @@
 //! The kernels are plain Rust written so the compiler vectorises them; on x86-64 they are compiled a second time
 //! with AVX2+FMA enabled and picked at runtime.
 
+use crate::grids::*;
+use crate::iquant::IQ1S_DELTA;
 use crate::half::f16_at;
 use tessera_gguf::GgmlType;
 
@@ -99,6 +101,12 @@ impl Act {
 /// Which kernel a weight type uses.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
+    Iq2Xxs,
+    Iq2Xs,
+    Iq2S,
+    Iq3Xxs,
+    Iq3S,
+    Iq1S,
     Q4_0,
     Q4_1,
     Q5_0,
@@ -132,6 +140,12 @@ impl Kind {
             T::Q5K => Kind::Q5K,
             T::Q6K => Kind::Q6K,
             T::Iq4Xs => Kind::Iq4Xs,
+            T::Iq2Xxs => Kind::Iq2Xxs,
+            T::Iq2Xs => Kind::Iq2Xs,
+            T::Iq2S => Kind::Iq2S,
+            T::Iq3Xxs => Kind::Iq3Xxs,
+            T::Iq3S => Kind::Iq3S,
+            T::Iq1S => Kind::Iq1S,
             T::F32 => Kind::F32,
             T::F16 => Kind::F16,
             T::Bf16 => Kind::Bf16,
@@ -144,6 +158,7 @@ impl Kind {
         match self {
             Kind::Q4_0 | Kind::Q4_1 | Kind::Q5_0 | Kind::Q5_1 | Kind::Q8_0 | Kind::Iq4Nl => !act.q32.is_empty(),
             Kind::Q2K | Kind::Q3K | Kind::Q4K | Kind::Q5K | Kind::Q6K | Kind::Iq4Xs => !act.q256.is_empty(),
+            Kind::Iq2Xxs | Kind::Iq2Xs | Kind::Iq2S | Kind::Iq3Xxs | Kind::Iq3S | Kind::Iq1S => !act.q256.is_empty(),
             Kind::F32 | Kind::F16 | Kind::Bf16 => true,
         }
     }
@@ -226,6 +241,12 @@ fn generic(kind: Kind, row: &[u8], a: &Act) -> f32 {
         Kind::Q5K => q5_k(row, &a.q256),
         Kind::Q6K => q6_k(row, &a.q256),
         Kind::Iq4Xs => iq4_xs(row, &a.q256),
+        Kind::Iq2Xxs => iq2_xxs(row, &a.q256),
+        Kind::Iq2Xs => iq2_xs(row, &a.q256),
+        Kind::Iq2S => iq2_s(row, &a.q256),
+        Kind::Iq3Xxs => iq3_xxs(row, &a.q256),
+        Kind::Iq3S => iq3_s(row, &a.q256),
+        Kind::Iq1S => iq1_s(row, &a.q256),
         Kind::F32 => f32_row(row, &a.f),
         Kind::F16 => f16_row(row, &a.f),
         Kind::Bf16 => bf16_row(row, &a.f),
@@ -593,6 +614,158 @@ fn iq4_xs(w: &[u8], y: &[Q8b256]) -> f32 {
     sum
 }
 
+
+// ---- grid I-quants on 8-bit activations: each group of 8 weights comes from a codebook (grid) with signs; the
+// integer dot is taken per group and scaled once per block (ggml's vec_dot_iq*_q8_K, written for the compiler) ----
+
+#[inline(always)]
+fn u16_le(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+#[inline(always)]
+fn u32_le(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+/// sum of grid[j] (+/- by the sign bits) * y[j] over 8 values
+#[inline(always)]
+fn grid8(grid: [u8; 8], signs: u8, y: &[i8]) -> i32 {
+    let mut s = 0i32;
+    for j in 0..8 {
+        let g = grid[j] as i32 * y[j] as i32;
+        s += if signs & (1 << j) != 0 { -g } else { g };
+    }
+    s
+}
+
+fn iq2_xxs(w: &[u8], y: &[Q8b256]) -> f32 {
+    let mut sum = 0f32;
+    for (b, yb) in w.chunks_exact(66).zip(y) {
+        let mut bsum = 0i32;
+        for ib in 0..8 {
+            let o = 2 + 8 * ib;
+            let a1 = u32_le(b, o + 4);
+            let ls = 2 * (a1 >> 28) as i32 + 1;
+            let mut s = 0i32;
+            for l in 0..4 {
+                let grid = IQ2XXS_GRID[b[o + l] as usize].to_le_bytes();
+                let signs = KSIGNS_IQ2XS[((a1 >> (7 * l)) & 127) as usize];
+                s += grid8(grid, signs, &yb.qs[32 * ib + 8 * l..]);
+            }
+            bsum += ls * s;
+        }
+        sum += f16_at(b, 0) * yb.d * 0.125 * bsum as f32;
+    }
+    sum
+}
+
+fn iq2_xs(w: &[u8], y: &[Q8b256]) -> f32 {
+    let mut sum = 0f32;
+    for (b, yb) in w.chunks_exact(74).zip(y) {
+        let mut bsum = 0i32;
+        for ib in 0..8 {
+            let sc = b[66 + ib];
+            let ls = [2 * (sc & 0x0f) as i32 + 1, 2 * (sc >> 4) as i32 + 1];
+            for l in 0..4 {
+                let q = u16_le(b, 2 + 2 * (4 * ib + l));
+                let grid = IQ2XS_GRID[(q & 511) as usize].to_le_bytes();
+                let signs = KSIGNS_IQ2XS[(q >> 9) as usize];
+                bsum += ls[l / 2] * grid8(grid, signs, &yb.qs[32 * ib + 8 * l..]);
+            }
+        }
+        sum += f16_at(b, 0) * yb.d * 0.125 * bsum as f32;
+    }
+    sum
+}
+
+fn iq2_s(w: &[u8], y: &[Q8b256]) -> f32 {
+    let mut sum = 0f32;
+    for (b, yb) in w.chunks_exact(82).zip(y) {
+        let (qs, signs, qh, scales) = (&b[2..34], &b[34..66], &b[66..74], &b[74..82]);
+        let mut bsum = 0i32;
+        for ib in 0..8 {
+            let ls = [2 * (scales[ib] & 0x0f) as i32 + 1, 2 * (scales[ib] >> 4) as i32 + 1];
+            for l in 0..4 {
+                let idx = qs[4 * ib + l] as usize | (((qh[ib] as usize) << (8 - 2 * l)) & 0x300);
+                let grid = IQ2S_GRID[idx].to_le_bytes();
+                bsum += ls[l / 2] * grid8(grid, signs[4 * ib + l], &yb.qs[32 * ib + 8 * l..]);
+            }
+        }
+        sum += f16_at(b, 0) * yb.d * 0.125 * bsum as f32;
+    }
+    sum
+}
+
+fn iq3_xxs(w: &[u8], y: &[Q8b256]) -> f32 {
+    let mut sum = 0f32;
+    for (b, yb) in w.chunks_exact(98).zip(y) {
+        let qs = &b[2..66];
+        let mut bsum = 0i32;
+        for ib in 0..8 {
+            let aux = u32_le(b, 66 + 4 * ib);
+            let ls = 2 * (aux >> 28) as i32 + 1;
+            let mut s = 0i32;
+            for l in 0..4 {
+                let signs = KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize];
+                let g1 = IQ3XXS_GRID[qs[8 * ib + 2 * l] as usize].to_le_bytes();
+                let g2 = IQ3XXS_GRID[qs[8 * ib + 2 * l + 1] as usize].to_le_bytes();
+                let grid = [g1[0], g1[1], g1[2], g1[3], g2[0], g2[1], g2[2], g2[3]];
+                s += grid8(grid, signs, &yb.qs[32 * ib + 8 * l..]);
+            }
+            bsum += ls * s;
+        }
+        sum += f16_at(b, 0) * yb.d * 0.25 * bsum as f32;
+    }
+    sum
+}
+
+fn iq3_s(w: &[u8], y: &[Q8b256]) -> f32 {
+    let mut sum = 0f32;
+    for (b, yb) in w.chunks_exact(110).zip(y) {
+        let (qs, qh, signs, scales) = (&b[2..66], &b[66..74], &b[74..106], &b[106..110]);
+        let mut bsum = 0i32;
+        for sub in 0..8 {
+            let ls = 1 + 2 * ((scales[sub / 2] >> (4 * (sub % 2))) & 0x0f) as i32;
+            let (q, h, s) = (&qs[8 * sub..8 * sub + 8], qh[sub] as usize, &signs[4 * sub..4 * sub + 4]);
+            let mut t = 0i32;
+            for l in 0..4 {
+                let g1 = IQ3S_GRID[q[2 * l] as usize | ((h << (8 - 2 * l)) & 256)].to_le_bytes();
+                let g2 = IQ3S_GRID[q[2 * l + 1] as usize | ((h << (7 - 2 * l)) & 256)].to_le_bytes();
+                let grid = [g1[0], g1[1], g1[2], g1[3], g2[0], g2[1], g2[2], g2[3]];
+                t += grid8(grid, s[l], &yb.qs[32 * sub + 8 * l..]);
+            }
+            bsum += ls * t;
+        }
+        sum += f16_at(b, 0) * yb.d * bsum as f32;
+    }
+    sum
+}
+
+fn iq1_s(w: &[u8], y: &[Q8b256]) -> f32 {
+    let mut sum = 0f32;
+    for (b, yb) in w.chunks_exact(50).zip(y) {
+        let qs = &b[2..34];
+        let mut acc = 0f32;
+        for ib in 0..8 {
+            let qh = u16_le(b, 34 + 2 * ib);
+            let ls = 2 * ((qh >> 12) & 7) as i32 + 1;
+            let mut s = 0i32;
+            for l in 0..4 {
+                let idx = qs[4 * ib + l] as usize | ((((qh >> (3 * l)) & 7) as usize) << 8);
+                let grid = IQ1S_GRID[idx].to_le_bytes();
+                for j in 0..8 {
+                    s += (grid[j] as i8) as i32 * yb.qs[32 * ib + 8 * l + j] as i32;
+                }
+            }
+            let delta = if qh & 0x8000 != 0 { -IQ1S_DELTA } else { IQ1S_DELTA };
+            let ysum = yb.bsums[2 * ib] as i32 + yb.bsums[2 * ib + 1] as i32;
+            acc += ls as f32 * (s as f32 + delta * ysum as f32);
+        }
+        sum += f16_at(b, 0) * yb.d * acc;
+    }
+    sum
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,6 +792,7 @@ mod tests {
             // keep the f16 scales sane (small positive), like real weights
             let f16_offsets: &[usize] = match ty {
                 GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 | GgmlType::Iq4Nl | GgmlType::Iq4Xs => &[0],
+                GgmlType::Iq2Xxs | GgmlType::Iq2Xs | GgmlType::Iq2S | GgmlType::Iq3Xxs | GgmlType::Iq3S | GgmlType::Iq1S => &[0],
                 GgmlType::Q4_1 | GgmlType::Q5_1 | GgmlType::Q4K | GgmlType::Q5K => &[0, 2],
                 GgmlType::Q2K => &[80, 82],
                 GgmlType::Q3K => &[108],

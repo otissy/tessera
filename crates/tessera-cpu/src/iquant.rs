@@ -229,7 +229,7 @@ pub fn iq3_s(b: &[u8], y: &mut [f32]) {
     }
 }
 
-const IQ1S_DELTA: f32 = 0.125;
+pub const IQ1S_DELTA: f32 = 0.125;
 
 pub fn iq1_s(b: &[u8], y: &mut [f32]) {
     let d = f16_at(b, 0);
