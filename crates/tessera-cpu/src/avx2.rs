@@ -56,20 +56,31 @@ pub fn has(kind: Kind) -> bool {
 /// out[n] = row . acts[n] for n < acts.len() <= MAX_N.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub unsafe fn rows_dot(kind: Kind, row: &[u8], acts: &[&Act], out: &mut [f32]) {
+    // the number of activations is a compile-time constant in each kernel, so their sums stay in registers
+    macro_rules! go {
+        ($f:ident) => {
+            match acts.len() {
+                1 => $f::<1>(row, acts, out),
+                2 => $f::<2>(row, acts, out),
+                3 => $f::<3>(row, acts, out),
+                _ => $f::<4>(row, acts, out),
+            }
+        };
+    }
     match kind {
-        Kind::Q8_0 => q8_0(row, acts, out),
-        Kind::Q4_0 => q4_0(row, acts, out),
-        Kind::Q4K => q4_k(row, acts, out),
-        Kind::Q5K => q5_k(row, acts, out),
-        Kind::Q6K => q6_k(row, acts, out),
+        Kind::Q8_0 => go!(q8_0),
+        Kind::Q4_0 => go!(q4_0),
+        Kind::Q4K => go!(q4_k),
+        Kind::Q5K => go!(q5_k),
+        Kind::Q6K => go!(q6_k),
         _ => unreachable!(),
     }
 }
 
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn q8_0(row: &[u8], acts: &[&Act], out: &mut [f32]) {
-    let n = acts.len();
-    let mut acc = [_mm256_setzero_ps(); MAX_N];
+unsafe fn q8_0<const N: usize>(row: &[u8], acts: &[&Act], out: &mut [f32]) {
+    let n = N;
+    let mut acc = [_mm256_setzero_ps(); N];
     for (i, b) in row.chunks_exact(34).enumerate() {
         let d = f16(b, 0);
         let qx = loadb(&b[2..34]);
@@ -84,9 +95,9 @@ unsafe fn q8_0(row: &[u8], acts: &[&Act], out: &mut [f32]) {
 }
 
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn q4_0(row: &[u8], acts: &[&Act], out: &mut [f32]) {
-    let n = acts.len();
-    let mut acc = [_mm256_setzero_ps(); MAX_N];
+unsafe fn q4_0<const N: usize>(row: &[u8], acts: &[&Act], out: &mut [f32]) {
+    let n = N;
+    let mut acc = [_mm256_setzero_ps(); N];
     let low = _mm256_set1_epi8(0x0f);
     let eight = _mm256_set1_epi8(8);
     for (i, b) in row.chunks_exact(18).enumerate() {
@@ -114,10 +125,10 @@ fn scale_min_k4(j: usize, q: &[u8]) -> (i16, i16) {
 }
 
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn q4_k(row: &[u8], acts: &[&Act], out: &mut [f32]) {
-    let n = acts.len();
-    let mut acc = [_mm256_setzero_ps(); MAX_N];
-    let mut accm = [0f32; MAX_N];
+unsafe fn q4_k<const N: usize>(row: &[u8], acts: &[&Act], out: &mut [f32]) {
+    let n = N;
+    let mut acc = [_mm256_setzero_ps(); N];
+    let mut accm = [0f32; N];
     let low = _mm256_set1_epi8(0x0f);
     for (i, b) in row.chunks_exact(144).enumerate() {
         let (d, dmin) = (f16(b, 0), f16(b, 2));
@@ -126,7 +137,7 @@ unsafe fn q4_k(row: &[u8], acts: &[&Act], out: &mut [f32]) {
         for (j, s) in sc.iter_mut().enumerate() {
             *s = scale_min_k4(j, scales);
         }
-        let mut sumi = [_mm256_setzero_si256(); MAX_N];
+        let mut sumi = [_mm256_setzero_si256(); N];
         for j in 0..4 {
             let q = loadb(&b[16 + 32 * j..16 + 32 * j + 32]);
             let ql = _mm256_and_si256(q, low);
@@ -155,10 +166,10 @@ unsafe fn q4_k(row: &[u8], acts: &[&Act], out: &mut [f32]) {
 }
 
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn q5_k(row: &[u8], acts: &[&Act], out: &mut [f32]) {
-    let n = acts.len();
-    let mut acc = [_mm256_setzero_ps(); MAX_N];
-    let mut accm = [0f32; MAX_N];
+unsafe fn q5_k<const N: usize>(row: &[u8], acts: &[&Act], out: &mut [f32]) {
+    let n = N;
+    let mut acc = [_mm256_setzero_ps(); N];
+    let mut accm = [0f32; N];
     let low = _mm256_set1_epi8(0x0f);
     let one = _mm256_set1_epi8(1);
     for (i, b) in row.chunks_exact(176).enumerate() {
@@ -169,7 +180,7 @@ unsafe fn q5_k(row: &[u8], acts: &[&Act], out: &mut [f32]) {
         for (j, s) in sc.iter_mut().enumerate() {
             *s = scale_min_k4(j, scales);
         }
-        let mut sumi = [_mm256_setzero_si256(); MAX_N];
+        let mut sumi = [_mm256_setzero_si256(); N];
         for j in 0..4 {
             let q = loadb(&b[48 + 32 * j..48 + 32 * j + 32]);
             let sh_lo = _mm_cvtsi32_si128(2 * j as i32);
@@ -202,10 +213,10 @@ unsafe fn q5_k(row: &[u8], acts: &[&Act], out: &mut [f32]) {
 }
 
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn q6_k(row: &[u8], acts: &[&Act], out: &mut [f32]) {
-    let n = acts.len();
-    let mut acc = [_mm256_setzero_ps(); MAX_N];
-    let mut accm = [0f32; MAX_N];
+unsafe fn q6_k<const N: usize>(row: &[u8], acts: &[&Act], out: &mut [f32]) {
+    let n = N;
+    let mut acc = [_mm256_setzero_ps(); N];
+    let mut accm = [0f32; N];
     let low = _mm256_set1_epi8(0x0f);
     let m03 = _mm256_set1_epi8(0x03);
     let m0c = _mm256_set1_epi8(0x0c);
@@ -214,7 +225,7 @@ unsafe fn q6_k(row: &[u8], acts: &[&Act], out: &mut [f32]) {
     for (i, b) in row.chunks_exact(210).enumerate() {
         let d = f16(b, 208);
         let sc: [i8; 16] = std::array::from_fn(|k| b[192 + k] as i8);
-        let mut sumi = [_mm256_setzero_si256(); MAX_N];
+        let mut sumi = [_mm256_setzero_si256(); N];
         for h in 0..2 {
             let q1 = loadb(&b[64 * h..64 * h + 32]);
             let q2 = loadb(&b[64 * h + 32..64 * h + 64]);
