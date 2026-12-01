@@ -520,7 +520,9 @@ impl<'m> Session<'m> {
     fn gpu_buffers(m: &Model, n_ctx: usize) -> Result<GpuSession> {
         let gr = m.gpu.as_ref().and_then(|g| g.graph()).ok_or("no GPU graph")?;
         let hp = &m.hp;
-        let (cap, ne, hd) = (MAX_BATCH, hp.n_embd, hp.head_dim);
+        // whole prompts in one GPU pass (weights unpacked once), within ~256 MB of attention scratch
+        let cap = (256usize << 20) / (4 * hp.n_head * n_ctx.max(1));
+        let (cap, ne, hd) = (cap.clamp(16, 512), hp.n_embd, hp.head_dim);
         let (q_dim, kv_dim) = (hp.n_head * hd, hp.n_head_kv * hd);
         let mut kc = Vec::new();
         let mut vc = Vec::new();
@@ -563,7 +565,7 @@ impl<'m> Session<'m> {
     /// Feed several tokens (a prompt); returns the logits after the last one.
     pub fn forward_batch(&mut self, tokens: &[u32]) -> std::result::Result<&[f32], String> {
         let per = match &self.gpu {
-            Some(g) => self.batch.clamp(1, g.cap),
+            Some(g) => g.cap,
             None => self.batch.max(1),
         };
         for chunk in tokens.chunks(per) {

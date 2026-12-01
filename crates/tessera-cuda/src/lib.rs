@@ -257,7 +257,7 @@ impl Cuda {
             }
             // whole-layer kernels: optional, older PTX may not have them
             let mut ops = Vec::new();
-            for k in ["rms_norm", "rope", "attention", "add", "add_bias", "glu", "store_kv"] {
+            for k in ["rms_norm", "rope", "attention", "add", "add_bias", "glu", "store_kv", "attention2"] {
                 let mut f = std::ptr::null_mut();
                 let kn = std::ffi::CString::new(k).unwrap();
                 if (api.cuModuleGetFunction)(&mut f, module, kn.as_ptr()) == 0 {
@@ -460,7 +460,8 @@ impl Graph for Cuda {
             .i(window as i32)
             .f(scale)
             .i(n_ctx as i32);
-        self.launch(self.op("attention")?, (n_head as u32, nb as u32), 128, a)
+        let f = self.op("attention2").or_else(|_| self.op("attention"))?;
+        self.launch(f, (n_head as u32, nb as u32), 128, a)
     }
 
     fn add(&self, x: DevF, y: DevF, n: usize) -> Result<(), String> {
@@ -530,7 +531,8 @@ impl Cuda {
 
 impl Backend for Cuda {
     fn graph(&self) -> Option<&dyn Graph> {
-        (self.ops.len() == 7).then_some(self as &dyn Graph)
+        let need = ["rms_norm", "rope", "attention", "add", "add_bias", "glu", "store_kv"];
+        need.iter().all(|n| self.ops.iter().any(|(k, _)| k == n)).then_some(self as &dyn Graph)
     }
 
     fn name(&self) -> String {

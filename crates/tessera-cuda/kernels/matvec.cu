@@ -486,3 +486,64 @@ extern "C" __global__ void mvq_q6_k(const u8* w, const signed char* xq, const fl
     s = warp_sum(s);
     if (lane == 0) y[row] = s;
 }
+
+// attention, faster layout: 4 warps per (head, token); each warp scores keys t = warp, warp+4, ... with its 32 lanes
+// splitting the head's dimensions (reads of a key row line up), softmax over the block, then threads take output
+// dimensions and walk the values in order (reads line up again).
+extern "C" __global__ void attention2(const float* q, const float* kc, const float* vc, float* out, float* scratch,
+                                      int n_head, int group, int hd, int kv_dim, int pos0, int window, float scale, int n_ctx) {
+    int h = blockIdx.x, b = blockIdx.y, kh = h / group;
+    int pos = pos0 + b;
+    int first = window > 0 ? max(0, pos + 1 - window) : 0;
+    int n = pos + 1 - first;
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    const float* qh = q + ((size_t)b * n_head + h) * hd;
+    float* sc = scratch + ((size_t)b * n_head + h) * n_ctx;
+    __shared__ float red[32];
+    __shared__ float qs[256];
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) qs[d] = qh[d];
+    __syncthreads();
+    float mx = -1e30f;
+    for (int t = warp; t < n; t += nw) {
+        const float* k = kc + (size_t)(first + t) * kv_dim + kh * hd;
+        float s = 0.f;
+        for (int d = lane; d < hd; d += 32) s += qs[d] * k[d];
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
+        s *= scale;
+        if (lane == 0) sc[t] = s;
+        mx = fmaxf(mx, s);
+    }
+    if (lane == 0) red[warp] = mx;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float m = red[0];
+        for (int i = 1; i < nw; ++i) m = fmaxf(m, red[i]);
+        red[31] = m;
+    }
+    __syncthreads();
+    mx = red[31];
+    float sum = 0.f;
+    for (int t = threadIdx.x; t < n; t += blockDim.x) {
+        float e = __expf(sc[t] - mx);
+        sc[t] = e;
+        sum += e;
+    }
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, o);
+    __syncthreads();
+    if (lane == 0) red[warp] = sum;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float s = 0.f;
+        for (int i = 0; i < nw; ++i) s += red[i];
+        red[30] = s;
+    }
+    __syncthreads();
+    float inv = 1.f / red[30];
+    float* o = out + ((size_t)b * n_head + h) * hd;
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) {
+        float acc = 0.f;
+        const float* v = vc + (size_t)first * kv_dim + kh * hd + d;
+        for (int t = 0; t < n; ++t) acc += sc[t] * v[(size_t)t * kv_dim];
+        o[d] = acc * inv;
+    }
+}
