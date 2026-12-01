@@ -73,6 +73,7 @@ fn bench(args: &[String]) -> Result<(), String> {
         next = tessera_model::sample::argmax(l);
     }
     let tg_s = t.elapsed().as_secs_f64();
+    eprint!("{}", tessera_model::profile::report());
     println!(
         "{} | {:.2} GB | {} threads, {} kernels | pp{pp} {:.1} tok/s | tg{tg} {:.1} tok/s",
         Path::new(&args[0]).file_name().and_then(|f| f.to_str()).unwrap_or("?"),

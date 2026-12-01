@@ -131,6 +131,31 @@ pub fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
+/// cos/sin of every rotary pair's angle at `pos` (computed once per position, used by every head and layer).
+pub fn rope_table(pos: usize, n_dims: usize, base: f32, freq_factors: Option<&[f32]>, out: &mut Vec<(f32, f32)>) {
+    out.clear();
+    for i in 0..n_dims / 2 {
+        let mut theta = pos as f32 * base.powf(-((2 * i) as f32) / n_dims as f32);
+        if let Some(ff) = freq_factors {
+            theta /= ff[i];
+        }
+        let (s, c) = theta.sin_cos();
+        out.push((c, s));
+    }
+}
+
+/// Rotary position embedding for one head with a table from `rope_table`.
+#[inline]
+pub fn rope_with(x: &mut [f32], table: &[(f32, f32)], neox: bool) {
+    let half = table.len();
+    for (i, &(cos, sin)) in table.iter().enumerate() {
+        let (a, b) = if neox { (i, i + half) } else { (2 * i, 2 * i + 1) };
+        let (x0, x1) = (x[a], x[b]);
+        x[a] = x0 * cos - x1 * sin;
+        x[b] = x0 * sin + x1 * cos;
+    }
+}
+
 /// Rotary position embedding for one head, in place.
 /// `neox`: pairs are (i, i + n_dims/2) (Qwen, GPT-NeoX); otherwise neighbours (2i, 2i+1) (Llama in GGUF).
 /// `freq_factors` (Llama 3.1 rope_freqs): divides each pair's angle.

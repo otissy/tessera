@@ -3,6 +3,7 @@
 //! is compared with llama.cpp in CI; speed (fused quantised kernels, batching, GPU) comes in the next steps.
 
 mod mmap;
+pub mod profile;
 pub mod sample;
 
 use std::path::Path;
@@ -315,6 +316,15 @@ impl<'m> Session<'m> {
         let mut o = vec![0f32; nb * ne];
         let mut g = vec![0f32; nb * hp.n_ff];
         let mut u = vec![0f32; nb * hp.n_ff];
+        let mut clock = profile::Clock::new(profile::on());
+        let tables: Vec<Vec<(f32, f32)>> = (0..nb)
+            .map(|b| {
+                let mut t = Vec::new();
+                ops::rope_table(pos0 + b, hp.rope_dims, hp.rope_base, freqs, &mut t);
+                t
+            })
+            .collect();
+        clock.lap("other");
 
         for (l, layer) in m.layers.iter().enumerate() {
             // attention
@@ -322,9 +332,11 @@ impl<'m> Session<'m> {
                 ops::rms_norm(&x[b * ne..(b + 1) * ne], &layer.attn_norm, eps, &mut xn);
                 a.set(&xn);
             }
+            clock.lap("other");
             ops::matmul(&m.qm(layer.wq), &acts, &mut q);
             ops::matmul(&m.qm(layer.wk), &acts, &mut k);
             ops::matmul(&m.qm(layer.wv), &acts, &mut v);
+            clock.lap("matmul qkv");
             for b in 0..nb {
                 let (qb, kb, vb) = (&mut q[b * q_dim..(b + 1) * q_dim], &mut k[b * kv_dim..(b + 1) * kv_dim], &mut v[b * kv_dim..(b + 1) * kv_dim]);
                 add(qb, layer.bq.as_deref());
@@ -337,11 +349,12 @@ impl<'m> Session<'m> {
                     kb.chunks_exact_mut(hd).for_each(|h| ops::rms_norm_inplace(h, w, eps));
                 }
                 let pos = pos0 + b;
-                qb.chunks_exact_mut(hd).for_each(|h| ops::rope(h, pos, hp.rope_dims, hp.rope_base, neox, freqs));
-                kb.chunks_exact_mut(hd).for_each(|h| ops::rope(h, pos, hp.rope_dims, hp.rope_base, neox, freqs));
+                qb.chunks_exact_mut(hd).for_each(|h| ops::rope_with(h, &tables[b], neox));
+                kb.chunks_exact_mut(hd).for_each(|h| ops::rope_with(h, &tables[b], neox));
                 self.k_cache[l][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(kb);
                 self.v_cache[l][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(vb);
             }
+            clock.lap("norm/rope");
             {
                 let (kc, vc, qr) = (&self.k_cache[l], &self.v_cache[l], &q);
                 let out = SharedMut::new(&mut att);
@@ -367,10 +380,13 @@ impl<'m> Session<'m> {
                     }
                 });
             }
+            clock.lap("attention");
             for (b, a) in acts.iter_mut().enumerate() {
                 a.set(&att[b * q_dim..(b + 1) * q_dim]);
             }
+            clock.lap("other");
             ops::matmul(&m.qm(layer.wo), &acts, &mut o);
+            clock.lap("matmul o");
             add(&mut x, Some(&o[..]));
 
             // feed-forward (SwiGLU)
@@ -378,21 +394,27 @@ impl<'m> Session<'m> {
                 ops::rms_norm(&x[b * ne..(b + 1) * ne], &layer.ffn_norm, eps, &mut xn);
                 a.set(&xn);
             }
+            clock.lap("other");
             ops::matmul(&m.qm(layer.gate), &acts, &mut g);
             ops::matmul(&m.qm(layer.up), &acts, &mut u);
+            clock.lap("matmul gate/up");
             for (gv, uv) in g.iter_mut().zip(&u) {
                 *gv = ops::silu(*gv) * uv;
             }
             for (b, a) in acts.iter_mut().enumerate() {
                 a.set(&g[b * hp.n_ff..(b + 1) * hp.n_ff]);
             }
+            clock.lap("other");
             ops::matmul(&m.qm(layer.down), &acts, &mut o);
+            clock.lap("matmul down");
             add(&mut x, Some(&o[..]));
         }
         // logits only for the last token
         let last = &x[(nb - 1) * ne..];
         ops::rms_norm(last, &m.output_norm, eps, &mut xn);
+        clock.lap("other");
         ops::matvec(&m.qm(m.output), &Act::new(&xn), &mut self.logits);
+        clock.lap("output");
         self.pos += nb;
         Ok(())
     }
