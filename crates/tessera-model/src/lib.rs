@@ -348,7 +348,7 @@ impl Model {
             }
         };
         if let Some(ss) = hp.ssm {
-            if ss.d_inner != ss.dt_rank * ss.d_state || ss.dt_rank % ss.n_group.max(1) != 0 || ss.d_conv < 2 {
+            if ss.d_inner != ss.dt_rank * ss.d_state || ss.dt_rank % ss.n_group.max(1) != 0 || ss.d_conv < 2 || ss.d_conv > 9 {
                 return Err(format!("unexpected gated delta-net sizes: {ss:?}"));
             }
         }
@@ -1441,23 +1441,35 @@ impl<'m> Session<'m> {
         let scale = 1.0 / (d as f32).sqrt();
         let eps = hp.eps;
         let pool = tessera_cpu::pool::global();
-        // causal depthwise conv over [the last kc-1 inputs | this token] for every token, then SiLU (per channel in
-        // token order: the history moves along)
-        for b in 0..nb {
-            let xin = &mut qkv[b * conv_dim..(b + 1) * conv_dim];
-            for (c, xc) in xin.iter_mut().enumerate() {
-                let w = &g.conv[c * kc..(c + 1) * kc];
-                let st = &mut rec.conv[c * (kc - 1)..(c + 1) * (kc - 1)];
-                let mut acc = *xc * w[kc - 1];
-                for (sv, wv) in st.iter().zip(w) {
-                    acc += sv * wv;
+        // causal depthwise conv over [the last kc-1 inputs | this token] for every token, then SiLU: channels in
+        // parallel, each walking the tokens with its history in registers
+        {
+            let chunk = 64;
+            let (xs, hs) = (SharedMut::new(&mut qkv), SharedMut::new(&mut rec.conv));
+            pool.run(conv_dim.div_ceil(chunk), &|t| {
+                for c in t * chunk..((t + 1) * chunk).min(conv_dim) {
+                    let w = &g.conv[c * kc..(c + 1) * kc];
+                    // SAFETY: task t owns channels t*chunk.. of every token and of the history
+                    let hist = unsafe { hs.slice(c * (kc - 1), kc - 1) };
+                    let mut h = [0f32; 8];
+                    h[..kc - 1].copy_from_slice(hist);
+                    for b in 0..nb {
+                        let xc = unsafe { &mut xs.slice(b * conv_dim + c, 1)[0] };
+                        let mut acc = *xc * w[kc - 1];
+                        for i in 0..kc - 1 {
+                            acc += h[i] * w[i];
+                        }
+                        h.copy_within(1..kc - 1, 0);
+                        h[kc - 2] = *xc;
+                        *xc = ops::silu(acc);
+                    }
+                    hist.copy_from_slice(&h[..kc - 1]);
                 }
-                st.copy_within(1.., 0);
-                st[kc - 2] = *xc;
-                *xc = ops::silu(acc);
-            }
-            // q and k: L2-normalised per head
-            for h in xin[..2 * key_dim].chunks_exact_mut(d) {
+            });
+        }
+        // q and k: L2-normalised per head
+        for b in 0..nb {
+            for h in qkv[b * conv_dim..b * conv_dim + 2 * key_dim].chunks_exact_mut(d) {
                 let n = (h.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
                 h.iter_mut().for_each(|v| *v /= n);
             }
