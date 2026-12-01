@@ -7,6 +7,8 @@ pub mod sample;
 
 use std::path::Path;
 use tessera_cpu::ops::{self, QMatrix};
+use tessera_cpu::pool::SharedMut;
+use tessera_cpu::qdot::Act;
 use tessera_cpu::quant;
 use tessera_gguf::{Endian, GgmlType, Gguf};
 use tessera_tokenizer::Tokenizer;
@@ -235,48 +237,31 @@ impl Loader<'_> {
     }
 }
 
-/// A running conversation: the key/value cache and scratch buffers. `forward` takes one token at a time.
+/// How many prompt tokens go through the model together (weights are read once per batch).
+pub const MAX_BATCH: usize = 64;
+
+/// A running conversation: the key/value cache and scratch buffers.
 pub struct Session<'m> {
     m: &'m Model,
     pub n_ctx: usize,
     pub pos: usize,
-    pub threads: usize,
     k_cache: Vec<Vec<f32>>,
     v_cache: Vec<Vec<f32>>,
-    x: Vec<f32>,
-    xn: Vec<f32>,
-    q: Vec<f32>,
-    k: Vec<f32>,
-    v: Vec<f32>,
-    att: Vec<f32>,
-    o: Vec<f32>,
-    g: Vec<f32>,
-    u: Vec<f32>,
-    scores: Vec<f32>,
     logits: Vec<f32>,
 }
 
 impl<'m> Session<'m> {
+    /// `threads`: size of the shared CPU pool (only the first session's value counts).
     pub fn new(m: &'m Model, n_ctx: usize, threads: usize) -> Session<'m> {
+        tessera_cpu::pool::init(threads);
         let hp = &m.hp;
         let kv_dim = hp.n_head_kv * hp.head_dim;
         Session {
             m,
             n_ctx,
             pos: 0,
-            threads: threads.max(1),
             k_cache: (0..hp.n_layer).map(|_| vec![0.0; n_ctx * kv_dim]).collect(),
             v_cache: (0..hp.n_layer).map(|_| vec![0.0; n_ctx * kv_dim]).collect(),
-            x: vec![0.0; hp.n_embd],
-            xn: vec![0.0; hp.n_embd],
-            q: vec![0.0; hp.n_head * hp.head_dim],
-            k: vec![0.0; kv_dim],
-            v: vec![0.0; kv_dim],
-            att: vec![0.0; hp.n_head * hp.head_dim],
-            o: vec![0.0; hp.n_embd],
-            g: vec![0.0; hp.n_ff],
-            u: vec![0.0; hp.n_ff],
-            scores: vec![0.0; n_ctx],
             logits: vec![0.0; hp.n_vocab],
         }
     }
@@ -285,88 +270,131 @@ impl<'m> Session<'m> {
         self.pos = 0;
     }
 
-    /// Feed one token at the next position; returns the logits for the token after it.
+    /// Feed one token; returns the logits for the token after it.
     pub fn forward(&mut self, token: u32) -> std::result::Result<&[f32], String> {
+        self.forward_batch(&[token])
+    }
+
+    /// Feed several tokens (a prompt); returns the logits after the last one.
+    pub fn forward_batch(&mut self, tokens: &[u32]) -> std::result::Result<&[f32], String> {
+        for chunk in tokens.chunks(MAX_BATCH) {
+            self.batch(chunk)?;
+        }
+        Ok(&self.logits[..])
+    }
+
+    fn batch(&mut self, tokens: &[u32]) -> std::result::Result<(), String> {
         let m = self.m;
         let hp = &m.hp;
-        if self.pos >= self.n_ctx {
+        let nb = tokens.len();
+        if self.pos + nb > self.n_ctx {
             return Err(format!("the context is full ({} tokens)", self.n_ctx));
         }
-        if token as usize >= hp.n_vocab {
-            return Err(format!("token {token} is outside the vocabulary"));
+        if let Some(t) = tokens.iter().find(|&&t| t as usize >= hp.n_vocab) {
+            return Err(format!("token {t} is outside the vocabulary"));
         }
-        let (pos, th, eps) = (self.pos, self.threads, hp.eps);
-        let hd = hp.head_dim;
-        let kv_dim = hp.n_head_kv * hd;
+        let (pos0, eps) = (self.pos, hp.eps);
+        let (ne, hd) = (hp.n_embd, hp.head_dim);
+        let (q_dim, kv_dim) = (hp.n_head * hd, hp.n_head_kv * hd);
         let group = hp.n_head / hp.n_head_kv;
         let scale = 1.0 / (hd as f32).sqrt();
         let neox = m.arch.neox();
         let freqs = m.rope_freqs.as_deref();
+        let pool = tessera_cpu::pool::global();
 
-        m.qm(m.embd).row_f32(token as usize, &mut self.x);
+        let mut x = vec![0f32; nb * ne];
+        for (b, &t) in tokens.iter().enumerate() {
+            m.qm(m.embd).row_f32(t as usize, &mut x[b * ne..(b + 1) * ne]);
+        }
+        let mut xn = vec![0f32; ne];
+        let mut acts: Vec<Act> = (0..nb).map(|_| Act::new(&[])).collect();
+        let mut q = vec![0f32; nb * q_dim];
+        let mut k = vec![0f32; nb * kv_dim];
+        let mut v = vec![0f32; nb * kv_dim];
+        let mut att = vec![0f32; nb * q_dim];
+        let mut o = vec![0f32; nb * ne];
+        let mut g = vec![0f32; nb * hp.n_ff];
+        let mut u = vec![0f32; nb * hp.n_ff];
+
         for (l, layer) in m.layers.iter().enumerate() {
             // attention
-            ops::rms_norm(&self.x, &layer.attn_norm, eps, &mut self.xn);
-            ops::matvec(&m.qm(layer.wq), &self.xn, &mut self.q, th);
-            ops::matvec(&m.qm(layer.wk), &self.xn, &mut self.k, th);
-            ops::matvec(&m.qm(layer.wv), &self.xn, &mut self.v, th);
-            add(&mut self.q, layer.bq.as_deref());
-            add(&mut self.k, layer.bk.as_deref());
-            add(&mut self.v, layer.bv.as_deref());
-            if let Some(w) = &layer.q_norm {
-                for h in self.q.chunks_exact_mut(hd) {
-                    ops::rms_norm_inplace(h, w, eps);
+            for (b, a) in acts.iter_mut().enumerate() {
+                ops::rms_norm(&x[b * ne..(b + 1) * ne], &layer.attn_norm, eps, &mut xn);
+                a.set(&xn);
+            }
+            ops::matmul(&m.qm(layer.wq), &acts, &mut q);
+            ops::matmul(&m.qm(layer.wk), &acts, &mut k);
+            ops::matmul(&m.qm(layer.wv), &acts, &mut v);
+            for b in 0..nb {
+                let (qb, kb, vb) = (&mut q[b * q_dim..(b + 1) * q_dim], &mut k[b * kv_dim..(b + 1) * kv_dim], &mut v[b * kv_dim..(b + 1) * kv_dim]);
+                add(qb, layer.bq.as_deref());
+                add(kb, layer.bk.as_deref());
+                add(vb, layer.bv.as_deref());
+                if let Some(w) = &layer.q_norm {
+                    qb.chunks_exact_mut(hd).for_each(|h| ops::rms_norm_inplace(h, w, eps));
                 }
-            }
-            if let Some(w) = &layer.k_norm {
-                for h in self.k.chunks_exact_mut(hd) {
-                    ops::rms_norm_inplace(h, w, eps);
+                if let Some(w) = &layer.k_norm {
+                    kb.chunks_exact_mut(hd).for_each(|h| ops::rms_norm_inplace(h, w, eps));
                 }
+                let pos = pos0 + b;
+                qb.chunks_exact_mut(hd).for_each(|h| ops::rope(h, pos, hp.rope_dims, hp.rope_base, neox, freqs));
+                kb.chunks_exact_mut(hd).for_each(|h| ops::rope(h, pos, hp.rope_dims, hp.rope_base, neox, freqs));
+                self.k_cache[l][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(kb);
+                self.v_cache[l][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(vb);
             }
-            for h in self.q.chunks_exact_mut(hd) {
-                ops::rope(h, pos, hp.rope_dims, hp.rope_base, neox, freqs);
-            }
-            for h in self.k.chunks_exact_mut(hd) {
-                ops::rope(h, pos, hp.rope_dims, hp.rope_base, neox, freqs);
-            }
-            let (kc, vc) = (&mut self.k_cache[l], &mut self.v_cache[l]);
-            kc[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&self.k);
-            vc[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&self.v);
-            for h in 0..hp.n_head {
-                let kh = h / group;
-                let qh = &self.q[h * hd..(h + 1) * hd];
-                let scores = &mut self.scores[..=pos];
-                for (t, s) in scores.iter_mut().enumerate() {
-                    let off = t * kv_dim + kh * hd;
-                    *s = quant::dot(qh, &kc[off..off + hd]) * scale;
-                }
-                ops::softmax(scores);
-                let out = &mut self.att[h * hd..(h + 1) * hd];
-                out.fill(0.0);
-                for (t, p) in scores.iter().enumerate() {
-                    let off = t * kv_dim + kh * hd;
-                    for (o, v) in out.iter_mut().zip(&vc[off..off + hd]) {
-                        *o += p * v;
+            {
+                let (kc, vc, qr) = (&self.k_cache[l], &self.v_cache[l], &q);
+                let out = SharedMut::new(&mut att);
+                pool.run(nb * hp.n_head, &|task| {
+                    let (b, h) = (task / hp.n_head, task % hp.n_head);
+                    let kh = h / group;
+                    let n_keys = pos0 + b + 1;
+                    let qh = &qr[b * q_dim + h * hd..b * q_dim + (h + 1) * hd];
+                    let mut scores = vec![0f32; n_keys];
+                    for (t, s) in scores.iter_mut().enumerate() {
+                        let off = t * kv_dim + kh * hd;
+                        *s = quant::dot(qh, &kc[off..off + hd]) * scale;
                     }
-                }
+                    ops::softmax(&mut scores);
+                    // SAFETY: each (b, h) task writes its own head slice
+                    let dst = unsafe { out.slice(b * q_dim + h * hd, hd) };
+                    dst.fill(0.0);
+                    for (t, p) in scores.iter().enumerate() {
+                        let off = t * kv_dim + kh * hd;
+                        for (d, val) in dst.iter_mut().zip(&vc[off..off + hd]) {
+                            *d += p * val;
+                        }
+                    }
+                });
             }
-            ops::matvec(&m.qm(layer.wo), &self.att, &mut self.o, th);
-            add(&mut self.x, Some(&self.o[..]));
+            for (b, a) in acts.iter_mut().enumerate() {
+                a.set(&att[b * q_dim..(b + 1) * q_dim]);
+            }
+            ops::matmul(&m.qm(layer.wo), &acts, &mut o);
+            add(&mut x, Some(&o[..]));
 
             // feed-forward (SwiGLU)
-            ops::rms_norm(&self.x, &layer.ffn_norm, eps, &mut self.xn);
-            ops::matvec(&m.qm(layer.gate), &self.xn, &mut self.g, th);
-            ops::matvec(&m.qm(layer.up), &self.xn, &mut self.u, th);
-            for (g, u) in self.g.iter_mut().zip(&self.u) {
-                *g = ops::silu(*g) * u;
+            for (b, a) in acts.iter_mut().enumerate() {
+                ops::rms_norm(&x[b * ne..(b + 1) * ne], &layer.ffn_norm, eps, &mut xn);
+                a.set(&xn);
             }
-            ops::matvec(&m.qm(layer.down), &self.g, &mut self.o, th);
-            add(&mut self.x, Some(&self.o[..]));
+            ops::matmul(&m.qm(layer.gate), &acts, &mut g);
+            ops::matmul(&m.qm(layer.up), &acts, &mut u);
+            for (gv, uv) in g.iter_mut().zip(&u) {
+                *gv = ops::silu(*gv) * uv;
+            }
+            for (b, a) in acts.iter_mut().enumerate() {
+                a.set(&g[b * hp.n_ff..(b + 1) * hp.n_ff]);
+            }
+            ops::matmul(&m.qm(layer.down), &acts, &mut o);
+            add(&mut x, Some(&o[..]));
         }
-        ops::rms_norm(&self.x, &m.output_norm, eps, &mut self.xn);
-        ops::matvec(&m.qm(m.output), &self.xn, &mut self.logits, th);
-        self.pos += 1;
-        Ok(&self.logits[..])
+        // logits only for the last token
+        let last = &x[(nb - 1) * ne..];
+        ops::rms_norm(last, &m.output_norm, eps, &mut xn);
+        ops::matvec(&m.qm(m.output), &Act::new(&xn), &mut self.logits);
+        self.pos += nb;
+        Ok(())
     }
 }
 

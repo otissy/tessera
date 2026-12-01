@@ -15,6 +15,7 @@ use tessera_model::{Model, Session};
 const USAGE: &str = "usage:
   tessera inspect  <model.gguf>
   tessera tokenize <model.gguf> <text>
+  tessera bench    <model.gguf> [-p prompt_tokens] [-n gen_tokens] [--threads n]
   tessera run      <model.gguf> [-n tokens] [--temp t] [--top-k k] [--top-p p] [--seed s] [--ctx n] [--threads n] [--no-display-prompt] <prompt>";
 
 fn main() -> ExitCode {
@@ -23,6 +24,7 @@ fn main() -> ExitCode {
         Some("inspect") if args.len() == 2 => inspect(Path::new(&args[1])),
         Some("tokenize") if args.len() == 3 => tokenize(&args[1], &args[2]),
         Some("run") if args.len() >= 3 => run(&args[1..]),
+        Some("bench") if args.len() >= 2 => bench(&args[1..]),
         Some("--version") | Some("-V") => {
             println!("tessera {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -39,6 +41,48 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Speed test like llama-bench: prompt processing (pp) and token generation (tg), tokens per second.
+fn bench(args: &[String]) -> Result<(), String> {
+    let (mut pp, mut tg) = (128usize, 32usize);
+    let mut threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut it = args[1..].iter();
+    while let Some(a) = it.next() {
+        let v = it.next().ok_or_else(|| format!("{a} needs a value"))?;
+        let n: usize = v.parse().map_err(|_| format!("{a}: \"{v}\" is not a number"))?;
+        match a.as_str() {
+            "-p" => pp = n,
+            "-n" => tg = n,
+            "--threads" | "-t" => threads = n.max(1),
+            _ => return Err(format!("unknown option {a}")),
+        }
+    }
+    let model = Model::open(&args[0])?;
+    let mut sess = Session::new(&model, pp + tg + 1, threads);
+    let start = model.tokenizer.bos.unwrap_or(1) as usize;
+    let nv = model.hp.n_vocab;
+    let prompt: Vec<u32> = (0..pp).map(|i| ((start + i * 7) % nv) as u32).collect();
+    let t = Instant::now();
+    sess.forward_batch(&prompt)?;
+    let pp_s = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    let mut next = 1u32;
+    for _ in 0..tg {
+        let l = sess.forward(next)?;
+        next = tessera_model::sample::argmax(l);
+    }
+    let tg_s = t.elapsed().as_secs_f64();
+    println!(
+        "{} | {:.2} GB | {} threads, {} kernels | pp{pp} {:.1} tok/s | tg{tg} {:.1} tok/s",
+        Path::new(&args[0]).file_name().and_then(|f| f.to_str()).unwrap_or("?"),
+        model.weight_bytes() as f64 / 1e9,
+        tessera_cpu::pool::global().threads(),
+        tessera_cpu::qdot::backend_name(),
+        pp as f64 / pp_s,
+        tg as f64 / tg_s
+    );
+    Ok(())
 }
 
 fn tokenize(model: &str, text: &str) -> Result<(), String> {
@@ -100,10 +144,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
     }
     let t1 = Instant::now();
-    let mut logits = Vec::new();
-    for &id in &ids {
-        logits = sess.forward(id)?.to_vec();
-    }
+    let mut logits = sess.forward_batch(&ids)?.to_vec();
     let prompt_time = t1.elapsed();
     let t2 = Instant::now();
     let mut generated = 0;
@@ -122,13 +163,14 @@ fn run(args: &[String]) -> Result<(), String> {
     out.finish();
     let gen_time = t2.elapsed();
     eprintln!(
-        "\ntessera: loaded in {:.2}s | prompt {} tokens, {:.1} tok/s | generated {} tokens, {:.1} tok/s | {} threads",
+        "\ntessera: loaded in {:.2}s | prompt {} tokens, {:.1} tok/s | generated {} tokens, {:.1} tok/s | {} threads, {} kernels",
         load.as_secs_f64(),
         ids.len(),
         ids.len() as f64 / prompt_time.as_secs_f64().max(1e-9),
         generated,
         generated as f64 / gen_time.as_secs_f64().max(1e-9),
-        threads
+        tessera_cpu::pool::global().threads(),
+        tessera_cpu::qdot::backend_name()
     );
     Ok(())
 }

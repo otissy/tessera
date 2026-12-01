@@ -1,0 +1,201 @@
+//! A persistent thread pool for the forward pass. Spawning threads for every matrix product costs more than the
+//! product itself on small models, so workers stay alive, spin briefly between jobs (one token = hundreds of jobs),
+//! then sleep. `run(n, f)` calls f(0..n) spread over all threads, the caller included, and returns when all are done.
+
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+struct Job<'a> {
+    f: &'a (dyn Fn(usize) + Sync),
+    n: usize,
+    next: AtomicUsize,
+    done: AtomicUsize,
+}
+
+struct Shared {
+    job: AtomicPtr<Job<'static>>,
+    generation: AtomicU64,
+    inside: AtomicUsize,
+    stop: AtomicBool,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+pub struct Pool {
+    shared: Arc<Shared>,
+    threads: usize,
+    run_lock: Mutex<()>,
+}
+
+const SPINS: u32 = 20_000;
+
+fn work(job: &Job) {
+    loop {
+        let i = job.next.fetch_add(1, SeqCst);
+        if i >= job.n {
+            break;
+        }
+        (job.f)(i);
+        job.done.fetch_add(1, SeqCst);
+    }
+}
+
+impl Pool {
+    pub fn new(threads: usize) -> Pool {
+        let threads = threads.max(1);
+        let shared = Arc::new(Shared {
+            job: AtomicPtr::new(std::ptr::null_mut()),
+            generation: AtomicU64::new(0),
+            inside: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            cv: Condvar::new(),
+        });
+        for w in 1..threads {
+            let s = shared.clone();
+            std::thread::Builder::new()
+                .name(format!("tessera-{w}"))
+                .spawn(move || worker(&s))
+                .expect("could not start a worker thread");
+        }
+        Pool { shared, threads, run_lock: Mutex::new(()) }
+    }
+
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    /// Call `f(i)` for every i in 0..n on all threads; returns when every call has finished.
+    pub fn run(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
+        if n == 0 {
+            return;
+        }
+        if self.threads == 1 || n == 1 {
+            for i in 0..n {
+                f(i);
+            }
+            return;
+        }
+        let _serial = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let job = Job { f, n, next: AtomicUsize::new(0), done: AtomicUsize::new(0) };
+        let sh = &*self.shared;
+        sh.job.store(&job as *const Job as *mut Job<'static>, SeqCst);
+        {
+            let _g = sh.lock.lock().unwrap_or_else(|e| e.into_inner());
+            sh.generation.fetch_add(1, SeqCst);
+            sh.cv.notify_all();
+        }
+        work(&job);
+        while job.done.load(SeqCst) < n {
+            std::hint::spin_loop();
+        }
+        // no worker may still be looking at `job` when it goes out of scope
+        sh.job.store(std::ptr::null_mut(), SeqCst);
+        while sh.inside.load(SeqCst) != 0 {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+fn worker(sh: &Shared) {
+    let mut seen = sh.generation.load(SeqCst);
+    loop {
+        let mut spins = 0u32;
+        loop {
+            if sh.stop.load(SeqCst) {
+                return;
+            }
+            let g = sh.generation.load(SeqCst);
+            if g != seen {
+                seen = g;
+                break;
+            }
+            spins += 1;
+            if spins < SPINS {
+                std::hint::spin_loop();
+            } else {
+                let mut guard = sh.lock.lock().unwrap_or_else(|e| e.into_inner());
+                while sh.generation.load(SeqCst) == seen && !sh.stop.load(SeqCst) {
+                    guard = sh.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                spins = 0;
+            }
+        }
+        sh.inside.fetch_add(1, SeqCst);
+        let p = sh.job.load(SeqCst);
+        if !p.is_null() {
+            // SAFETY: run() keeps the job alive until `inside` is back to 0 after it cleared the pointer.
+            work(unsafe { &*p });
+        }
+        sh.inside.fetch_sub(1, SeqCst);
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, SeqCst);
+        let _g = self.shared.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.shared.cv.notify_all();
+    }
+}
+
+static GLOBAL: OnceLock<Pool> = OnceLock::new();
+
+/// Start the shared pool with `threads` threads (first call wins).
+pub fn init(threads: usize) -> &'static Pool {
+    GLOBAL.get_or_init(|| Pool::new(threads))
+}
+
+/// The shared pool (all cores if `init` wasn't called).
+pub fn global() -> &'static Pool {
+    GLOBAL.get_or_init(|| Pool::new(std::thread::available_parallelism().map_or(4, |n| n.get())))
+}
+
+/// A raw pointer that may be shared between pool tasks writing disjoint parts.
+#[derive(Clone, Copy)]
+pub struct SharedMut<T>(*mut T);
+unsafe impl<T> Send for SharedMut<T> {}
+unsafe impl<T> Sync for SharedMut<T> {}
+
+impl<T> SharedMut<T> {
+    pub fn new(s: &mut [T]) -> Self {
+        SharedMut(s.as_mut_ptr())
+    }
+    /// SAFETY: the caller writes only its own disjoint range, within the slice this was made from.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn slice(&self, start: usize, len: usize) -> &mut [T] {
+        std::slice::from_raw_parts_mut(self.0.add(start), len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runs_every_index_once() {
+        let p = Pool::new(4);
+        for round in 0..200 {
+            let n = 1 + round % 37;
+            let hits: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+            p.run(n, &|i| {
+                hits[i].fetch_add(1, SeqCst);
+            });
+            assert!(hits.iter().all(|h| h.load(SeqCst) == 1), "round {round}");
+        }
+    }
+
+    #[test]
+    fn disjoint_writes() {
+        let p = Pool::new(3);
+        let mut v = vec![0u32; 1000];
+        let out = SharedMut::new(&mut v);
+        p.run(10, &|t| {
+            let s = unsafe { out.slice(t * 100, 100) };
+            for (k, x) in s.iter_mut().enumerate() {
+                *x = (t * 100 + k) as u32;
+            }
+        });
+        assert!(v.iter().enumerate().all(|(i, x)| *x == i as u32));
+    }
+}

@@ -3,4 +3,6 @@
 
 pub mod half;
 pub mod ops;
+pub mod pool;
+pub mod qdot;
 pub mod quant;

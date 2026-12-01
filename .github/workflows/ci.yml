@@ -60,3 +60,10 @@ jobs:
             "models/stories15M-q4_0.gguf:Once upon a time" \
             "models/Qwen3-0.6B-Q8_0.gguf:The capital of France is" \
             "models/Qwen3-0.6B-Q4_K_M.gguf:The capital of France is"
+      - name: speed (same 4 threads)
+        run: |
+          for m in models/stories15M-q4_0.gguf models/Qwen3-0.6B-Q8_0.gguf models/Qwen3-0.6B-Q4_K_M.gguf; do
+            echo "== $(basename $m)"
+            target/release/tessera bench "$m" -p 128 -n 32 --threads 4
+            LD_LIBRARY_PATH="$LLAMA_DIR" "$LLAMA_DIR/llama-bench" -m "$m" -t 4 -p 128 -n 32 -r 2 -o md 2>/dev/null | grep -E "pp128|tg32" | sed 's/^/  llama.cpp /'
+          done

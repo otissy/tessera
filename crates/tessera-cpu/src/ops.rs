@@ -1,5 +1,7 @@
 //! The few math operations a transformer forward pass needs, on f32, CPU.
 
+use crate::pool::{self, SharedMut};
+use crate::qdot::{self, Act, Kind};
 use crate::quant::{self, BlockFn};
 use tessera_gguf::GgmlType;
 
@@ -11,6 +13,7 @@ pub struct QMatrix<'a> {
     pub cols: usize,
     pub data: &'a [u8],
     f: BlockFn,
+    kind: Option<Kind>,
     row_bytes: usize,
 }
 
@@ -19,15 +22,25 @@ impl<'a> QMatrix<'a> {
     pub fn new(ty: GgmlType, rows: usize, cols: usize, data: &'a [u8]) -> Option<Self> {
         let f = quant::block_fn(ty)?;
         let row_bytes = ty.bytes_for(cols as u64)? as usize;
-        (data.len() == row_bytes * rows).then_some(QMatrix { ty, rows, cols, data, f, row_bytes })
+        (data.len() == row_bytes * rows).then_some(QMatrix { ty, rows, cols, data, f, kind: Kind::of(ty), row_bytes })
     }
 
     pub fn row(&self, r: usize) -> &'a [u8] {
         &self.data[r * self.row_bytes..(r + 1) * self.row_bytes]
     }
 
+    /// Exact f32 dot product (dequantise, then multiply).
     pub fn row_dot(&self, r: usize, x: &[f32]) -> f32 {
         quant::row_dot(self.ty, self.f, self.row(r), x)
+    }
+
+    /// Fast dot product with a prepared activation (8-bit kernels where the type has one).
+    #[inline]
+    pub fn row_dot_act(&self, r: usize, a: &Act) -> f32 {
+        match self.kind {
+            Some(k) if k.usable(a) => qdot::row_dot(k, self.row(r), a),
+            _ => self.row_dot(r, &a.f),
+        }
     }
 
     /// Row `r` as floats (embedding lookup).
@@ -36,24 +49,31 @@ impl<'a> QMatrix<'a> {
     }
 }
 
-/// out = W x, rows split over `threads` threads.
-pub fn matvec(w: &QMatrix, x: &[f32], out: &mut [f32], threads: usize) {
-    assert_eq!(x.len(), w.cols);
-    assert_eq!(out.len(), w.rows);
-    if threads <= 1 || w.rows < 256 {
-        for (r, y) in out.iter_mut().enumerate() {
-            *y = w.row_dot(r, x);
-        }
-        return;
+/// out = W x on the shared thread pool.
+pub fn matvec(w: &QMatrix, x: &Act, out: &mut [f32]) {
+    matmul(w, std::slice::from_ref(x), out);
+}
+
+/// out[b * rows + r] = W x_b for every activation x_b: each weight row is read once for all of them
+/// (prompt processing reads the weights once per batch instead of once per token).
+pub fn matmul(w: &QMatrix, xs: &[Act], out: &mut [f32]) {
+    let (rows, nb) = (w.rows, xs.len());
+    assert_eq!(out.len(), rows * nb);
+    for x in xs {
+        assert_eq!(x.f.len(), w.cols);
     }
-    let chunk = w.rows.div_ceil(threads);
-    std::thread::scope(|s| {
-        for (ci, part) in out.chunks_mut(chunk).enumerate() {
-            s.spawn(move || {
-                for (k, y) in part.iter_mut().enumerate() {
-                    *y = w.row_dot(ci * chunk + k, x);
-                }
-            });
+    let pool = pool::global();
+    let tasks = (pool.threads() * 4).min(rows).max(1);
+    let per = rows.div_ceil(tasks);
+    let o = SharedMut::new(out);
+    pool.run(rows.div_ceil(per), &|t| {
+        let (r0, r1) = (t * per, ((t + 1) * per).min(rows));
+        for (b, x) in xs.iter().enumerate() {
+            // SAFETY: task t writes only rows r0..r1 of each output
+            let dst = unsafe { o.slice(b * rows + r0, r1 - r0) };
+            for (k, y) in dst.iter_mut().enumerate() {
+                *y = w.row_dot_act(r0 + k, x);
+            }
         }
     });
 }
@@ -138,15 +158,21 @@ mod tests {
     }
 
     #[test]
-    fn matvec_threads_agree() {
+    fn matvec_agrees_with_plain_dot() {
         let rows = 300;
         let cols = 64;
         let data: Vec<u8> = (0..rows * cols).flat_map(|i| ((i % 7) as f32 - 3.0).to_le_bytes()).collect();
         let w = QMatrix::new(GgmlType::F32, rows, cols, &data).unwrap();
         let x: Vec<f32> = (0..cols).map(|i| i as f32 * 0.5).collect();
-        let (mut a, mut b) = (vec![0.0; rows], vec![0.0; rows]);
-        matvec(&w, &x, &mut a, 1);
-        matvec(&w, &x, &mut b, 4);
-        assert_eq!(a, b);
+        let mut a = vec![0.0; rows];
+        matvec(&w, &Act::new(&x), &mut a);
+        for (r, v) in a.iter().enumerate() {
+            assert_eq!(*v, w.row_dot(r, &x), "row {r}");
+        }
+        let mut two = vec![0.0; 2 * rows];
+        matmul(&w, &[Act::new(&x), Act::new(&x)], &mut two);
+        assert_eq!(&two[..rows], &a[..]);
+        assert_eq!(&two[rows..], &a[..]);
     }
+
 }
