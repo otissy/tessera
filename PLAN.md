@@ -50,6 +50,21 @@ Next, in order: flash-decoding attention; MoE layers on the GPU; Vulkan kernel s
 CPU prompt speed (tiled GEMM); more architectures (phi3, gemma2, gpt-oss, deepseek2, glm4, granite, olmo2...);
 then the API server (step 3).
 
+## Status (2026-12-01, later)
+Done since: every llama.cpp pre-tokenizer name (cl100k, o200k, DeepSeek V3, Kimi, tekken, GPT-2 family) with a
+Unicode 18 table, checked against the real regexes; archs gemma2, phi3 (Phi-4), granite, olmo2, smollm3 (parity
+uses llama.cpp's exact tokens via llama-server); CUDA: recorded pass replayed per token (position in GPU memory),
+flash attention (prompt + a decode kernel with key splits), f16 KV cache, fused steps (add+norm+8-bit copy,
+qkv_post, gate+up+GLU, q/k/v in one launch), MoE layers on the GPU (route / expert products by id / combine, not yet
+tried on a real MoE file), GPU profiler (TESSERA_CUDA_PROFILE=1), host timing laps (TESSERA_PROFILE=1).
+RTX 3050, Qwen3-0.6B Q4_K_M after a 512 prompt: generate 120-126 tok/s (llama.cpp 149 after a prompt, 177 from empty),
+prompt 1,900 tok/s (llama.cpp 8,749). Host time per token is ~1%: the rest is GPU kernels.
+CPU (8 threads): prompt 57 tok/s (llama.cpp 429), generate 22-30 (40). Norms/quantising of a batch now threaded.
+Progress page: https://claude.ai/artifact/BRx74kdqz92fx6HPSybToW
+Next: measure the f16 cache + decode kernel + fusions; prompt attention and GEMM on tensor cores (mma); CPU GEMM
+with register blocking (or repacked rows like llama.cpp's Q4_K 8x8); hybrid MoE (attention on GPU, experts on CPU)
+for MoE models bigger than VRAM; Vulkan speed; API server.
+
 ## GPU (user 2026-12-01: CUDA and Vulkan both at once)
 - One backend interface; weights uploaded once in their GGUF block layout; layers that don't fit in VRAM stay on
   the CPU (Strata-style split, chosen automatically from free VRAM; later re-balanced under load).
