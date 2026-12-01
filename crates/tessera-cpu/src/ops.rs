@@ -70,16 +70,21 @@ pub fn matvec(w: &QMatrix, x: &Act, out: &mut [f32]) {
 /// out[b * rows + r] = W x_b for every activation x_b: each weight row is read once for all of them
 /// (prompt processing reads the weights once per batch instead of once per token).
 pub fn matmul(w: &QMatrix, xs: &[Act], out: &mut [f32]) {
-    let (rows, nb) = (w.rows, xs.len());
+    let refs: Vec<&Act> = xs.iter().collect();
+    matmul_refs(w, &refs, out);
+}
+
+/// `matmul` for a list of references (a subset of a batch, e.g. the tokens routed to one expert).
+pub fn matmul_refs(w: &QMatrix, refs: &[&Act], out: &mut [f32]) {
+    let (rows, nb) = (w.rows, refs.len());
     assert_eq!(out.len(), rows * nb);
-    for x in xs {
+    for x in refs {
         assert_eq!(x.f.len(), w.cols);
     }
     let pool = pool::global();
     let tasks = (pool.threads() * 4).min(rows).max(1);
     let per = rows.div_ceil(tasks);
     let o = SharedMut::new(out);
-    let refs: Vec<&Act> = xs.iter().collect();
     let per_pass = crate::tune::acts_per_pass();
     pool.run(rows.div_ceil(per), &|t| {
         let (r0, r1) = (t * per, ((t + 1) * per).min(rows));
@@ -132,11 +137,19 @@ pub fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
+/// GELU, tanh approximation (Gemma).
+#[inline]
+pub fn gelu(x: f32) -> f32 {
+    const SQRT_2_OVER_PI: f32 = 0.797_884_6;
+    0.5 * x * (1.0 + (SQRT_2_OVER_PI * x * (1.0 + 0.044_715 * x * x)).tanh())
+}
+
 /// cos/sin of every rotary pair's angle at `pos` (computed once per position, used by every head and layer).
-pub fn rope_table(pos: usize, n_dims: usize, base: f32, freq_factors: Option<&[f32]>, out: &mut Vec<(f32, f32)>) {
+/// `pos` may be scaled (linear RoPE scaling).
+pub fn rope_table(pos: f32, n_dims: usize, base: f32, freq_factors: Option<&[f32]>, out: &mut Vec<(f32, f32)>) {
     out.clear();
     for i in 0..n_dims / 2 {
-        let mut theta = pos as f32 * base.powf(-((2 * i) as f32) / n_dims as f32);
+        let mut theta = pos * base.powf(-((2 * i) as f32) / n_dims as f32);
         if let Some(ff) = freq_factors {
             theta /= ff[i];
         }

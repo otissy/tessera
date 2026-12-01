@@ -37,7 +37,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: models
-          key: parity-models-v1
+          key: parity-models-v2
       - name: test models
         run: |
           mkdir -p models
@@ -45,6 +45,8 @@ jobs:
           get https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories15M-q4_0.gguf stories15M-q4_0.gguf
           get https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf Qwen3-0.6B-Q8_0.gguf
           get https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf Qwen3-0.6B-Q4_K_M.gguf
+          get https://huggingface.co/ggml-org/stories15M_MOE/resolve/main/stories15M_MOE-F16.gguf stories15M_MOE-F16.gguf
+          get https://huggingface.co/ggml-org/gemma-3-270m-GGUF/resolve/main/gemma-3-270m-Q8_0.gguf gemma-3-270m-Q8_0.gguf
           ls -la models
       - name: llama.cpp ${{ env.LLAMA_BUILD }}
         env:
@@ -59,7 +61,9 @@ jobs:
           python3 tools/parity.py "$LLAMA_DIR" target/release/tessera \
             "models/stories15M-q4_0.gguf:Once upon a time" \
             "models/Qwen3-0.6B-Q8_0.gguf:The capital of France is" \
-            "models/Qwen3-0.6B-Q4_K_M.gguf:The capital of France is"
+            "models/Qwen3-0.6B-Q4_K_M.gguf:The capital of France is" \
+            "models/stories15M_MOE-F16.gguf:Once upon a time" \
+            "models/gemma-3-270m-Q8_0.gguf:The capital of France is"
       - name: speed (threads = CPUs)
         run: |
           for m in models/stories15M-q4_0.gguf models/Qwen3-0.6B-Q8_0.gguf models/Qwen3-0.6B-Q4_K_M.gguf; do

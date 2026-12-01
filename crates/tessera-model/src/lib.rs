@@ -1,6 +1,6 @@
-//! Loading a GGUF model and running it on the CPU, one token at a time.
-//! Step 1 architectures: llama (Llama 1/2/3, Mistral, TinyLlama...), qwen2, qwen3. Correctness first: the output
-//! is compared with llama.cpp in CI; speed (fused quantised kernels, batching, GPU) comes in the next steps.
+//! Loading a GGUF model and running it on the CPU.
+//! Architectures: llama (Llama 1/2/3, Mistral, TinyLlama, SmolLM, and Mixtral-style MoE), qwen2, qwen3, qwen3moe,
+//! gemma3. Output is compared with llama.cpp in CI.
 
 mod mmap;
 pub mod profile;
@@ -21,7 +21,11 @@ pub enum Arch {
     Llama,
     Qwen2,
     Qwen3,
+    Qwen3Moe,
+    Gemma3,
 }
+
+pub const SUPPORTED: &str = "llama (incl. Mixtral-style MoE), qwen2, qwen3, qwen3moe, gemma3";
 
 impl Arch {
     fn from_name(s: &str) -> Option<Arch> {
@@ -29,11 +33,13 @@ impl Arch {
             "llama" => Arch::Llama,
             "qwen2" => Arch::Qwen2,
             "qwen3" => Arch::Qwen3,
+            "qwen3moe" => Arch::Qwen3Moe,
+            "gemma3" => Arch::Gemma3,
             _ => return None,
         })
     }
 
-    /// GGUF stores Llama's Q/K so that neighbouring values form rotary pairs; Qwen uses the NeoX half split.
+    /// GGUF stores Llama's Q/K so that neighbouring values form rotary pairs; the others use the NeoX half split.
     fn neox(self) -> bool {
         self != Arch::Llama
     }
@@ -52,6 +58,14 @@ pub struct HParams {
     pub rope_base: f32,
     pub rope_dims: usize,
     pub ctx_train: usize,
+    /// mixture of experts: experts per layer and experts used per token (0 = dense)
+    pub n_expert: usize,
+    pub n_expert_used: usize,
+    /// sliding-window layers see only the last `window` positions (Gemma 3)
+    pub window: Option<usize>,
+    pub rope_base_swa: f32,
+    /// linear RoPE scaling of the full-attention layers (positions are multiplied by this)
+    pub rope_pos_scale: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -61,6 +75,19 @@ struct TRef {
     ty: GgmlType,
     rows: usize,
     cols: usize,
+}
+
+impl TRef {
+    /// Expert `e` of a 3-D expert tensor (experts stored one after another).
+    fn expert(self, e: usize, n: usize) -> TRef {
+        let (rows, len) = (self.rows / n, self.len / n);
+        TRef { start: self.start + e * len, len, ty: self.ty, rows, cols: self.cols }
+    }
+}
+
+enum Ffn {
+    Dense { gate: TRef, up: TRef, down: TRef },
+    Moe { router: TRef, gate: TRef, up: TRef, down: TRef },
 }
 
 struct Layer {
@@ -74,10 +101,12 @@ struct Layer {
     bv: Option<Vec<f32>>,
     q_norm: Option<Vec<f32>>,
     k_norm: Option<Vec<f32>>,
+    attn_post_norm: Option<Vec<f32>>,
     ffn_norm: Vec<f32>,
-    gate: TRef,
-    up: TRef,
-    down: TRef,
+    ffn_post_norm: Option<Vec<f32>>,
+    ffn: Ffn,
+    /// sliding-window attention layer
+    swa: bool,
 }
 
 pub struct Model {
@@ -91,6 +120,11 @@ pub struct Model {
     output_norm: Vec<f32>,
     rope_freqs: Option<Vec<f32>>,
     layers: Vec<Layer>,
+    /// multiply the token embedding by this (Gemma: sqrt(n_embd))
+    emb_scale: Option<f32>,
+    /// GELU (tanh) instead of SiLU in the gated feed-forward
+    gelu: bool,
+    attn_scale: f32,
 }
 
 type Result<T> = std::result::Result<T, String>;
@@ -108,8 +142,7 @@ impl Model {
             return Err(format!("this model is split into {count} files; loading split models comes in a later step"));
         }
         let arch_name = gguf.architecture().unwrap_or("?").to_string();
-        let arch = Arch::from_name(&arch_name)
-            .ok_or_else(|| format!("architecture \"{arch_name}\" is not supported yet (this step runs llama, qwen2 and qwen3)"))?;
+        let arch = Arch::from_name(&arch_name).ok_or_else(|| format!("architecture \"{arch_name}\" is not supported yet (supported: {SUPPORTED})"))?;
         let tokenizer = Tokenizer::from_gguf(&gguf)?;
 
         let u = |k: &str| gguf.arch_key(k).and_then(|v| v.as_u64()).map(|v| v as usize);
@@ -123,31 +156,60 @@ impl Model {
         if n_head == 0 || n_head_kv == 0 || n_head % n_head_kv != 0 {
             return Err(format!("odd head counts: {n_head} query heads, {n_head_kv} key/value heads"));
         }
+        let n_expert = u("expert_count").unwrap_or(0);
+        let n_expert_used = u("expert_used_count").unwrap_or(0);
+        let gemma = arch == Arch::Gemma3;
+        let rope_pos_scale = match gguf.arch_key("rope.scaling.type").and_then(|v| v.as_str()) {
+            Some("linear") => f("rope.scaling.factor").filter(|v| *v > 0.0).map_or(1.0, |v| 1.0 / v),
+            _ => 1.0,
+        };
 
         let m = Loader { g: &gguf, map: &map[..] };
         let embd = m.tref("token_embd.weight")?;
         let output = if gguf.tensor("output.weight").is_some() { m.tref("output.weight")? } else { embd };
         let n_vocab = embd.rows;
-        let n_ff = u("feed_forward_length").unwrap_or(0);
-        let hp = HParams {
+        let mut hp = HParams {
             n_vocab,
             n_embd,
             n_layer,
             n_head,
             n_head_kv,
             head_dim,
-            n_ff,
+            n_ff: u("feed_forward_length").unwrap_or(0),
             eps: f("attention.layer_norm_rms_epsilon").unwrap_or(1e-5),
-            rope_base: f("rope.freq_base").unwrap_or(10000.0),
+            rope_base: f("rope.freq_base").unwrap_or(if gemma { 1_000_000.0 } else { 10000.0 }),
             rope_dims: u("rope.dimension_count").unwrap_or(head_dim),
             ctx_train: u("context_length").unwrap_or(4096),
+            n_expert,
+            n_expert_used,
+            window: if gemma { u("attention.sliding_window") } else { None },
+            rope_base_swa: 10000.0,
+            rope_pos_scale,
         };
         let q_dim = n_head * head_dim;
         let kv_dim = n_head_kv * head_dim;
         let mut layers = Vec::with_capacity(n_layer);
         for i in 0..n_layer {
             let t = |s: &str| format!("blk.{i}.{s}");
-            let layer = Layer {
+            let ffn = if gguf.tensor(&t("ffn_gate_inp.weight")).is_some() {
+                if n_expert == 0 || n_expert_used == 0 || n_expert_used > n_expert {
+                    return Err(format!("layer {i} has experts but the file gives {n_expert} experts, {n_expert_used} used"));
+                }
+                let (router, gate, up, down) = (m.tref(&t("ffn_gate_inp.weight"))?, m.tref(&t("ffn_gate_exps.weight"))?, m.tref(&t("ffn_up_exps.weight"))?, m.tref(&t("ffn_down_exps.weight"))?);
+                let ff = gate.rows / n_expert;
+                if router.rows != n_expert || router.cols != n_embd || gate.cols != n_embd || up.rows != gate.rows || down.rows != n_embd * n_expert || down.cols != ff {
+                    return Err(format!("layer {i}: expert tensors have unexpected shapes"));
+                }
+                Ffn::Moe { router, gate, up, down }
+            } else {
+                let (gate, up, down) = (m.tref(&t("ffn_gate.weight"))?, m.tref(&t("ffn_up.weight"))?, m.tref(&t("ffn_down.weight"))?);
+                let ff = gate.rows;
+                if gate.cols != n_embd || up.rows != ff || up.cols != n_embd || down.rows != n_embd || down.cols != ff {
+                    return Err(format!("layer {i}: feed-forward tensors have unexpected shapes"));
+                }
+                Ffn::Dense { gate, up, down }
+            };
+            layers.push(Layer {
                 attn_norm: m.vec(&t("attn_norm.weight"), n_embd)?,
                 wq: m.mat(&t("attn_q.weight"), q_dim, n_embd)?,
                 wk: m.mat(&t("attn_k.weight"), kv_dim, n_embd)?,
@@ -158,24 +220,40 @@ impl Model {
                 bv: m.opt_vec(&t("attn_v.bias"), kv_dim)?,
                 q_norm: m.opt_vec(&t("attn_q_norm.weight"), head_dim)?,
                 k_norm: m.opt_vec(&t("attn_k_norm.weight"), head_dim)?,
+                attn_post_norm: m.opt_vec(&t("post_attention_norm.weight"), n_embd)?,
                 ffn_norm: m.vec(&t("ffn_norm.weight"), n_embd)?,
-                gate: m.tref(&t("ffn_gate.weight"))?,
-                up: m.tref(&t("ffn_up.weight"))?,
-                down: m.tref(&t("ffn_down.weight"))?,
-            };
-            let ff = layer.gate.rows;
-            if layer.gate.cols != n_embd || layer.up.rows != ff || layer.up.cols != n_embd || layer.down.rows != n_embd || layer.down.cols != ff {
-                return Err(format!("layer {i}: feed-forward tensors have unexpected shapes"));
-            }
-            layers.push(layer);
+                ffn_post_norm: m.opt_vec(&t("post_ffw_norm.weight"), n_embd)?,
+                ffn,
+                // Gemma 3: five sliding-window layers, then one full-attention layer
+                swa: hp.window.is_some() && (i + 1) % 6 != 0,
+            });
         }
-        let hp = HParams { n_ff: if hp.n_ff == 0 { layers.first().map_or(0, |l| l.gate.rows) } else { hp.n_ff }, ..hp };
+        if hp.n_ff == 0 {
+            hp.n_ff = match &layers[0].ffn {
+                Ffn::Dense { gate, .. } => gate.rows,
+                Ffn::Moe { gate, .. } => gate.rows / n_expert,
+            };
+        }
         if embd.cols != n_embd || output.cols != n_embd {
             return Err("embedding / output tensors don't match the embedding length".into());
         }
         let output_norm = m.vec("output_norm.weight", n_embd)?;
         let rope_freqs = m.opt_vec("rope_freqs.weight", hp.rope_dims / 2)?;
-        Ok(Model { map, gguf, arch, hp, tokenizer, embd, output, output_norm, rope_freqs, layers })
+        Ok(Model {
+            map,
+            gguf,
+            arch,
+            hp,
+            tokenizer,
+            embd,
+            output,
+            output_norm,
+            rope_freqs,
+            layers,
+            emb_scale: gemma.then(|| (n_embd as f32).sqrt()),
+            gelu: gemma,
+            attn_scale: 1.0 / (head_dim as f32).sqrt(),
+        })
     }
 
     fn qm(&self, t: TRef) -> QMatrix<'_> {
@@ -198,7 +276,7 @@ impl Loader<'_> {
         let t = self.g.tensor(name).ok_or_else(|| format!("the model has no tensor \"{name}\""))?;
         if !quant::supported(t.ty) {
             return Err(format!(
-                "tensor \"{name}\" is {}, which this step can't run yet (it runs F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K-Q6_K, IQ4_NL, IQ4_XS)",
+                "tensor \"{name}\" is {}, which this version can't run yet (it runs F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K-Q6_K, IQ4_NL, IQ4_XS)",
                 t.ty
             ));
         }
@@ -254,7 +332,7 @@ pub struct Session<'m> {
 }
 
 impl<'m> Session<'m> {
-    /// `threads`: size of the shared CPU pool (only the first session's value counts).
+    /// `threads`: size of the shared CPU pool (if it isn't running yet).
     pub fn new(m: &'m Model, n_ctx: usize, threads: usize) -> Session<'m> {
         tessera_cpu::pool::init(threads);
         let hp = &m.hp;
@@ -282,12 +360,12 @@ impl<'m> Session<'m> {
     /// Feed several tokens (a prompt); returns the logits after the last one.
     pub fn forward_batch(&mut self, tokens: &[u32]) -> std::result::Result<&[f32], String> {
         for chunk in tokens.chunks(self.batch.max(1)) {
-            self.batch(chunk)?;
+            self.batch_pass(chunk)?;
         }
         Ok(&self.logits[..])
     }
 
-    fn batch(&mut self, tokens: &[u32]) -> std::result::Result<(), String> {
+    fn batch_pass(&mut self, tokens: &[u32]) -> std::result::Result<(), String> {
         let m = self.m;
         let hp = &m.hp;
         let nb = tokens.len();
@@ -301,7 +379,7 @@ impl<'m> Session<'m> {
         let (ne, hd) = (hp.n_embd, hp.head_dim);
         let (q_dim, kv_dim) = (hp.n_head * hd, hp.n_head_kv * hd);
         let group = hp.n_head / hp.n_head_kv;
-        let scale = 1.0 / (hd as f32).sqrt();
+        let scale = m.attn_scale;
         let neox = m.arch.neox();
         let freqs = m.rope_freqs.as_deref();
         let pool = tessera_cpu::pool::global();
@@ -310,6 +388,9 @@ impl<'m> Session<'m> {
         for (b, &t) in tokens.iter().enumerate() {
             m.qm(m.embd).row_f32(t as usize, &mut x[b * ne..(b + 1) * ne]);
         }
+        if let Some(s) = m.emb_scale {
+            x.iter_mut().for_each(|v| *v *= s);
+        }
         let mut xn = vec![0f32; ne];
         let mut acts: Vec<Act> = (0..nb).map(|_| Act::new(&[])).collect();
         let mut q = vec![0f32; nb * q_dim];
@@ -317,16 +398,14 @@ impl<'m> Session<'m> {
         let mut v = vec![0f32; nb * kv_dim];
         let mut att = vec![0f32; nb * q_dim];
         let mut o = vec![0f32; nb * ne];
-        let mut g = vec![0f32; nb * hp.n_ff];
-        let mut u = vec![0f32; nb * hp.n_ff];
         let mut clock = profile::Clock::new(profile::on());
-        let tables: Vec<Vec<(f32, f32)>> = (0..nb)
-            .map(|b| {
-                let mut t = Vec::new();
-                ops::rope_table(pos0 + b, hp.rope_dims, hp.rope_base, freqs, &mut t);
-                t
-            })
-            .collect();
+        let table = |b: usize, base: f32, pscale: f32| {
+            let mut t = Vec::new();
+            ops::rope_table((pos0 + b) as f32 * pscale, hp.rope_dims, base, freqs, &mut t);
+            t
+        };
+        let tables: Vec<Vec<(f32, f32)>> = (0..nb).map(|b| table(b, hp.rope_base, hp.rope_pos_scale)).collect();
+        let tables_swa: Vec<Vec<(f32, f32)>> = if hp.window.is_some() { (0..nb).map(|b| table(b, hp.rope_base_swa, 1.0)).collect() } else { Vec::new() };
         clock.lap("other");
 
         for (l, layer) in m.layers.iter().enumerate() {
@@ -340,6 +419,7 @@ impl<'m> Session<'m> {
             ops::matmul(&m.qm(layer.wk), &acts, &mut k);
             ops::matmul(&m.qm(layer.wv), &acts, &mut v);
             clock.lap("matmul qkv");
+            let tabs = if layer.swa { &tables_swa } else { &tables };
             for b in 0..nb {
                 let (qb, kb, vb) = (&mut q[b * q_dim..(b + 1) * q_dim], &mut k[b * kv_dim..(b + 1) * kv_dim], &mut v[b * kv_dim..(b + 1) * kv_dim]);
                 add(qb, layer.bq.as_deref());
@@ -351,32 +431,34 @@ impl<'m> Session<'m> {
                 if let Some(w) = &layer.k_norm {
                     kb.chunks_exact_mut(hd).for_each(|h| ops::rms_norm_inplace(h, w, eps));
                 }
+                qb.chunks_exact_mut(hd).for_each(|h| ops::rope_with(h, &tabs[b], neox));
+                kb.chunks_exact_mut(hd).for_each(|h| ops::rope_with(h, &tabs[b], neox));
                 let pos = pos0 + b;
-                qb.chunks_exact_mut(hd).for_each(|h| ops::rope_with(h, &tables[b], neox));
-                kb.chunks_exact_mut(hd).for_each(|h| ops::rope_with(h, &tables[b], neox));
                 self.k_cache[l][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(kb);
                 self.v_cache[l][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(vb);
             }
             clock.lap("norm/rope");
             {
                 let (kc, vc, qr) = (&self.k_cache[l], &self.v_cache[l], &q);
+                let window = if layer.swa { hp.window } else { None };
                 let out = SharedMut::new(&mut att);
                 pool.run(nb * hp.n_head, &|task| {
                     let (b, h) = (task / hp.n_head, task % hp.n_head);
                     let kh = h / group;
-                    let n_keys = pos0 + b + 1;
+                    let pos = pos0 + b;
+                    let first = window.map_or(0, |w| (pos + 1).saturating_sub(w));
                     let qh = &qr[b * q_dim + h * hd..b * q_dim + (h + 1) * hd];
-                    let mut scores = vec![0f32; n_keys];
-                    for (t, s) in scores.iter_mut().enumerate() {
-                        let off = t * kv_dim + kh * hd;
+                    let mut scores = vec![0f32; pos + 1 - first];
+                    for (i, s) in scores.iter_mut().enumerate() {
+                        let off = (first + i) * kv_dim + kh * hd;
                         *s = quant::dot(qh, &kc[off..off + hd]) * scale;
                     }
                     ops::softmax(&mut scores);
                     // SAFETY: each (b, h) task writes its own head slice
                     let dst = unsafe { out.slice(b * q_dim + h * hd, hd) };
                     dst.fill(0.0);
-                    for (t, p) in scores.iter().enumerate() {
-                        let off = t * kv_dim + kh * hd;
+                    for (i, p) in scores.iter().enumerate() {
+                        let off = (first + i) * kv_dim + kh * hd;
                         for (d, val) in dst.iter_mut().zip(&vc[off..off + hd]) {
                             *d += p * val;
                         }
@@ -390,26 +472,31 @@ impl<'m> Session<'m> {
             clock.lap("other");
             ops::matmul(&m.qm(layer.wo), &acts, &mut o);
             clock.lap("matmul o");
+            if let Some(w) = &layer.attn_post_norm {
+                o.chunks_exact_mut(ne).for_each(|r| ops::rms_norm_inplace(r, w, eps));
+            }
             add(&mut x, Some(&o[..]));
 
-            // feed-forward (SwiGLU)
+            // feed-forward
             for (b, a) in acts.iter_mut().enumerate() {
                 ops::rms_norm(&x[b * ne..(b + 1) * ne], &layer.ffn_norm, eps, &mut xn);
                 a.set(&xn);
             }
             clock.lap("other");
-            ops::matmul(&m.qm(layer.gate), &acts, &mut g);
-            ops::matmul(&m.qm(layer.up), &acts, &mut u);
-            clock.lap("matmul gate/up");
-            for (gv, uv) in g.iter_mut().zip(&u) {
-                *gv = ops::silu(*gv) * uv;
+            match &layer.ffn {
+                Ffn::Dense { gate, up, down } => {
+                    let refs: Vec<&Act> = acts.iter().collect();
+                    self.ffn(*gate, *up, *down, &refs, &mut o);
+                    clock.lap("matmul ffn");
+                }
+                Ffn::Moe { router, gate, up, down } => {
+                    self.moe(*router, *gate, *up, *down, &acts, &mut o);
+                    clock.lap("moe ffn");
+                }
             }
-            for (b, a) in acts.iter_mut().enumerate() {
-                a.set(&g[b * hp.n_ff..(b + 1) * hp.n_ff]);
+            if let Some(w) = &layer.ffn_post_norm {
+                o.chunks_exact_mut(ne).for_each(|r| ops::rms_norm_inplace(r, w, eps));
             }
-            clock.lap("other");
-            ops::matmul(&m.qm(layer.down), &acts, &mut o);
-            clock.lap("matmul down");
             add(&mut x, Some(&o[..]));
         }
         // logits only for the last token
@@ -420,6 +507,58 @@ impl<'m> Session<'m> {
         clock.lap("output");
         self.pos += nb;
         Ok(())
+    }
+
+    /// Gated feed-forward for the given activations: out = down(act(gate x) * up x), one row of `out` per input.
+    fn ffn(&self, gate: TRef, up: TRef, down: TRef, xs: &[&Act], out: &mut [f32]) {
+        let m = self.m;
+        let (n, ff) = (xs.len(), gate.rows);
+        let mut g = vec![0f32; n * ff];
+        let mut u = vec![0f32; n * ff];
+        ops::matmul_refs(&m.qm(gate), xs, &mut g);
+        ops::matmul_refs(&m.qm(up), xs, &mut u);
+        for (gv, uv) in g.iter_mut().zip(&u) {
+            *gv = if m.gelu { ops::gelu(*gv) } else { ops::silu(*gv) } * uv;
+        }
+        let hs: Vec<Act> = g.chunks_exact(ff).map(Act::new).collect();
+        let refs: Vec<&Act> = hs.iter().collect();
+        ops::matmul_refs(&m.qm(down), &refs, out);
+    }
+
+    /// Mixture of experts: each token picks its top experts; tokens are grouped per expert so each expert's
+    /// weights are read once per batch.
+    fn moe(&self, router: TRef, gate: TRef, up: TRef, down: TRef, acts: &[Act], out: &mut [f32]) {
+        let hp = &self.m.hp;
+        let (nb, ne, n_exp, k) = (acts.len(), hp.n_embd, hp.n_expert, hp.n_expert_used);
+        let mut logits = vec![0f32; nb * n_exp];
+        ops::matmul(&self.m.qm(router), acts, &mut logits);
+        // per expert: (token, weight)
+        let mut routed: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_exp];
+        for (b, l) in logits.chunks_exact_mut(n_exp).enumerate() {
+            ops::softmax(l);
+            let mut idx: Vec<usize> = (0..n_exp).collect();
+            idx.sort_by(|&a, &c| l[c].total_cmp(&l[a]));
+            let top = &idx[..k];
+            // weights renormalised over the chosen experts (Mixtral, Qwen3-MoE)
+            let sum: f32 = top.iter().map(|&e| l[e]).sum();
+            for &e in top {
+                routed[e].push((b, l[e] / sum));
+            }
+        }
+        out.fill(0.0);
+        for (e, toks) in routed.iter().enumerate() {
+            if toks.is_empty() {
+                continue;
+            }
+            let xs: Vec<&Act> = toks.iter().map(|&(b, _)| &acts[b]).collect();
+            let mut y = vec![0f32; toks.len() * ne];
+            self.ffn(gate.expert(e, n_exp), up.expert(e, n_exp), down.expert(e, n_exp), &xs, &mut y);
+            for (&(b, w), yr) in toks.iter().zip(y.chunks_exact(ne)) {
+                for (o, v) in out[b * ne..(b + 1) * ne].iter_mut().zip(yr) {
+                    *o += w * v;
+                }
+            }
+        }
     }
 }
 
