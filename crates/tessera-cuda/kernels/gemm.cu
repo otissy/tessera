@@ -555,3 +555,81 @@ DEQ16(q4_0, GQ4_0)
 DEQ16(q4_k, GQ4_K)
 DEQ16(q5_k, GQ5_K)
 DEQ16(q6_k, GQ6_K)
+
+// Bigger tiles for long prompts: a block (8 warps: 2 along W's rows x 4 along the tokens) makes a 128 x 128 tile
+// of C, each warp a 64 x 32 part (4 x 2 fragments), so every value loaded into shared memory feeds twice the
+// tensor-core work of gemm_f16_t. Same layout and rules: rows % 16 == 0, cols % 32 == 0, x padded to nbp tokens.
+#define G2_M 128
+#define G2_N 128
+extern "C" __global__ void __launch_bounds__(256) gemm_f16_t2(const __half* w, const __half* x, float* y, int rows, int cols,
+                                                              int nbp, int nb) {
+    __shared__ __align__(32) __half as[2][G2_M * GT_LD];
+    __shared__ __align__(32) __half bs[2][G2_N * GT_LD];
+    const int tid = threadIdx.x, warp = tid >> 5;
+    const int m0 = blockIdx.x * G2_M, n0 = blockIdx.y * G2_N;
+    const int wm = (warp & 1) * 64, wn = (warp >> 1) * 32;
+    uint4 ra[2], rb[2];
+    auto fetch = [&](int k) {
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const int p = tid + t * 256, r = p >> 2, c = (p & 3) * 8;
+            ra[t] = (m0 + r < rows) ? *(const uint4*)(w + (size_t)(m0 + r) * cols + k + c) : make_uint4(0, 0, 0, 0);
+            rb[t] = (n0 + r < nbp) ? *(const uint4*)(x + (size_t)(n0 + r) * cols + k + c) : make_uint4(0, 0, 0, 0);
+        }
+    };
+    auto stash = [&](int buf) {
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const int p = tid + t * 256, r = p >> 2, c = (p & 3) * 8;
+            *(uint4*)(&as[buf][r * GT_LD + c]) = ra[t];
+            *(uint4*)(&bs[buf][r * GT_LD + c]) = rb[t];
+        }
+    };
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4][2];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) wmma::fill_fragment(acc[i][j], 0.f);
+    fetch(0);
+    stash(0);
+    __syncthreads();
+    int buf = 0;
+    for (int k = 0; k < cols; k += GT_K) {
+        const bool more = k + GT_K < cols;
+        if (more) fetch(k + GT_K);
+#pragma unroll
+        for (int kk = 0; kk < GT_K; kk += 16) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b[2];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) wmma::load_matrix_sync(b[j], &bs[buf][(wn + 16 * j) * GT_LD + kk], GT_LD);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
+                wmma::load_matrix_sync(a, &as[buf][(wm + 16 * i) * GT_LD + kk], GT_LD);
+#pragma unroll
+                for (int j = 0; j < 2; ++j) wmma::mma_sync(acc[i][j], a, b[j], acc[i][j]);
+            }
+        }
+        if (more) {
+            stash(buf ^ 1);
+            __syncthreads();
+            buf ^= 1;
+        }
+    }
+    __syncthreads();
+    float* t = (float*)&as[0][0] + warp * 256;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int r = m0 + wm + 16 * i, bb = n0 + wn + 16 * j;
+            if (r >= rows || bb >= nb) continue;
+            wmma::store_matrix_sync(t, acc[i][j], 16, wmma::mem_col_major);
+            __syncwarp();
+            for (int e = tid & 31; e < 256; e += 32) {
+                const int ri = e & 15, bj = e >> 4;
+                if (bb + bj < nb) y[(size_t)(bb + bj) * rows + r + ri] = t[e];
+            }
+            __syncwarp();
+        }
+}

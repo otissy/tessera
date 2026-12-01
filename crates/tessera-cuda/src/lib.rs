@@ -178,8 +178,9 @@ pub struct Cuda {
     deq: Vec<(GgmlType, CuFunction)>,
     to_f16: Option<CuFunction>,
     gemm: Option<CuFunction>,
-    /// the tiled tensor-core GEMM (shared-memory slices, double-buffered)
+    /// the tiled tensor-core GEMM (shared-memory slices, double-buffered); t2: 128 x 128 tiles for long prompts
     gemm_t: Option<CuFunction>,
+    gemm_t2: Option<CuFunction>,
     /// flash attention on tensor cores for prompts (f16 cache), by head size 64 / 128
     flash_tc: Vec<(usize, CuFunction)>,
     /// tensor-core GEMM straight from the quantised weights (no unpack pass), per format
@@ -310,7 +311,7 @@ impl Cuda {
                 }
             }
             // tensor cores (Volta and newer): a second module; older GPUs can't load it and keep the plain kernels
-            let (mut deq, mut to_f16, mut gemm, mut gemm_t) = (Vec::new(), None, None, None);
+            let (mut deq, mut to_f16, mut gemm, mut gemm_t, mut gemm_t2) = (Vec::new(), None, None, None, None);
             let mut flash_tc = Vec::new();
             let mut gemm_q = Vec::new();
             let mut deq16 = Vec::new();
@@ -331,6 +332,7 @@ impl Cuda {
                     to_f16 = g2("to_f16");
                     gemm = g2("gemm_f16");
                     gemm_t = g2("gemm_f16_t").filter(|_| std::env::var_os("TESSERA_CUDA_NO_TILED").is_none());
+                    gemm_t2 = g2("gemm_f16_t2").filter(|_| std::env::var_os("TESSERA_CUDA_NO_TILED2").is_none());
                     if std::env::var_os("TESSERA_CUDA_NO_GEMMQ").is_none() {
                         for (ty, k) in [
                             (GgmlType::Q8_0, "q8_0"),
@@ -423,7 +425,7 @@ impl Cuda {
             for (hd, f) in &flash_tc {
                 names.push((*f, format!("flash attention, tensor cores, head {hd}")));
             }
-            for (f, n) in [(quantize, "quantize_q8"), (to_f16, "to_f16"), (gemm, "gemm_f16 (tensor cores)"), (gemm_t, "gemm_f16_t (tensor cores, tiled)")] {
+            for (f, n) in [(quantize, "quantize_q8"), (to_f16, "to_f16"), (gemm, "gemm_f16 (tensor cores)"), (gemm_t, "gemm_f16_t (tensor cores, tiled)"), (gemm_t2, "gemm_f16_t2 (tensor cores, 128x128)")] {
                 if let Some(f) = f {
                     names.push((f, n.to_string()));
                 }
@@ -472,6 +474,7 @@ impl Cuda {
                 to_f16,
                 gemm,
                 gemm_t,
+                gemm_t2,
                 flash_tc,
                 gemm_q,
                 deq16,
@@ -617,6 +620,9 @@ impl Cuda {
                 let total = nbp * cols;
                 self.launch(tf, ((total as u32).div_ceil(256), 1), 256, Args::new().p(x).p(xf).i((nb * cols) as i32).i(total as i32))?;
                 let a = Args::new().p(wf).p(xf).p(y).i(rows as i32).i(cols as i32).i(nbp as i32).i(nb as i32);
+                if let Some(g2) = self.gemm_t2.filter(|_| cols % 32 == 0 && nb >= 128) {
+                    return self.launch(g2, ((rows as u32).div_ceil(128), (nbp as u32).div_ceil(128)), 256, a);
+                }
                 if let Some(gt) = self.gemm_t.filter(|_| cols % 32 == 0) {
                     return self.launch(gt, ((rows as u32).div_ceil(128), (nbp as u32).div_ceil(64)), 256, a);
                 }
