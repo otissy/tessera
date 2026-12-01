@@ -986,15 +986,7 @@ impl<'m> Session<'m> {
 
         for (l, layer) in m.layers.iter().enumerate().skip(start) {
             // attention
-            for (b, a) in acts.iter_mut().enumerate() {
-                match &layer.attn_norm {
-                    Some(w) => {
-                        ops::rms_norm(&x[b * ne..(b + 1) * ne], w, eps, &mut xn);
-                        a.set(&xn);
-                    }
-                    None => a.set(&x[b * ne..(b + 1) * ne]),
-                }
-            }
+            set_acts(&x, layer.attn_norm.as_deref(), eps, ne, &mut acts);
             clock.lap("other");
             {
                 let refs: Vec<&Act> = acts.iter().collect();
@@ -1082,15 +1074,7 @@ impl<'m> Session<'m> {
             add(&mut x, Some(&o[..]));
 
             // feed-forward
-            for (b, a) in acts.iter_mut().enumerate() {
-                match &layer.ffn_norm {
-                    Some(w) => {
-                        ops::rms_norm(&x[b * ne..(b + 1) * ne], w, eps, &mut xn);
-                        a.set(&xn);
-                    }
-                    None => a.set(&x[b * ne..(b + 1) * ne]),
-                }
-            }
+            set_acts(&x, layer.ffn_norm.as_deref(), eps, ne, &mut acts);
             clock.lap("other");
             match &layer.ffn {
                 Ffn::Dense { gate, up, down } => {
@@ -1135,10 +1119,20 @@ impl<'m> Session<'m> {
         let mut u = vec![0f32; n * ff];
         m.mm(gate, xs, &mut g)?;
         m.mm(up, xs, &mut u)?;
-        for (gv, uv) in g.iter_mut().zip(&u) {
-            *gv = if m.gelu { ops::gelu(*gv) } else { ops::silu(*gv) } * uv;
+        // GLU and the 8-bit copy for the down product, one task per token
+        let mut hs: Vec<Act> = (0..n).map(|_| Act::new(&[])).collect();
+        {
+            let (gs, hsh) = (SharedMut::new(&mut g), SharedMut::new(&mut hs));
+            let (u, gelu) = (&u, m.gelu);
+            tessera_cpu::pool::global().run(n, &|b| {
+                // SAFETY: task b touches only row b of g and entry b of hs
+                let row = unsafe { gs.slice(b * ff, ff) };
+                for (gv, uv) in row.iter_mut().zip(&u[b * ff..(b + 1) * ff]) {
+                    *gv = if gelu { ops::gelu(*gv) } else { ops::silu(*gv) } * uv;
+                }
+                unsafe { hsh.slice(b, 1) }[0].set(row);
+            });
         }
-        let hs: Vec<Act> = g.chunks_exact(ff).map(Act::new).collect();
         let refs: Vec<&Act> = hs.iter().collect();
         m.mm(down, &refs, out)
     }
@@ -1179,6 +1173,25 @@ impl<'m> Session<'m> {
         }
         Ok(())
     }
+}
+
+/// The 8-bit activations of every token's row of `x` (after the RMS norm with `w`, if given), one task per token.
+fn set_acts(x: &[f32], w: Option<&[f32]>, eps: f32, ne: usize, acts: &mut [Act]) {
+    let sh = SharedMut::new(acts);
+    let n = acts.len();
+    tessera_cpu::pool::global().run(n, &|b| {
+        let row = &x[b * ne..(b + 1) * ne];
+        // SAFETY: task b touches only entry b
+        let a = &mut unsafe { sh.slice(b, 1) }[0];
+        match w {
+            Some(w) => {
+                let mut xn = vec![0f32; ne];
+                ops::rms_norm(row, w, eps, &mut xn);
+                a.set(&xn);
+            }
+            None => a.set(row),
+        }
+    });
 }
 
 fn add(x: &mut [f32], b: Option<&[f32]>) {
