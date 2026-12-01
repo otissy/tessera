@@ -178,6 +178,8 @@ pub struct Cuda {
     deq: Vec<(GgmlType, CuFunction)>,
     to_f16: Option<CuFunction>,
     gemm: Option<CuFunction>,
+    /// the tiled tensor-core GEMM (shared-memory slices, double-buffered)
+    gemm_t: Option<CuFunction>,
     f16s: Mutex<(u64, usize, u64, usize)>,
     ops: Vec<(&'static str, CuFunction)>,
     name: String,
@@ -302,7 +304,7 @@ impl Cuda {
                 }
             }
             // tensor cores (Volta and newer): a second module; older GPUs can't load it and keep the plain kernels
-            let (mut deq, mut to_f16, mut gemm) = (Vec::new(), None, None);
+            let (mut deq, mut to_f16, mut gemm, mut gemm_t) = (Vec::new(), None, None, None);
             if !GEMM_PTX.trim().is_empty() && std::env::var_os("TESSERA_CUDA_NO_TC").is_none() {
                 let src = std::ffi::CString::new(GEMM_PTX).map_err(|_| "PTX contains a zero byte")?;
                 let mut gm = std::ptr::null_mut();
@@ -319,6 +321,7 @@ impl Cuda {
                     }
                     to_f16 = g2("to_f16");
                     gemm = g2("gemm_f16");
+                    gemm_t = g2("gemm_f16_t").filter(|_| std::env::var_os("TESSERA_CUDA_NO_TILED").is_none());
                 }
             }
             // whole-layer kernels: optional, older PTX may not have them
@@ -374,7 +377,7 @@ impl Cuda {
                 names.push((*f, format!("experts dp4a gate+up+glu {ty}")));
             }
             kind(&deq, "unpack ", &mut names);
-            for (f, n) in [(quantize, "quantize_q8"), (to_f16, "to_f16"), (gemm, "gemm_f16 (tensor cores)")] {
+            for (f, n) in [(quantize, "quantize_q8"), (to_f16, "to_f16"), (gemm, "gemm_f16 (tensor cores)"), (gemm_t, "gemm_f16_t (tensor cores, tiled)")] {
                 if let Some(f) = f {
                     names.push((f, n.to_string()));
                 }
@@ -422,6 +425,7 @@ impl Cuda {
                 deq,
                 to_f16,
                 gemm,
+                gemm_t,
                 f16s: Mutex::new((0, 0, 0, 0)),
                 ops,
                 name,
@@ -553,6 +557,9 @@ impl Cuda {
                 let total = nbp * cols;
                 self.launch(tf, ((total as u32).div_ceil(256), 1), 256, Args::new().p(x).p(xf).i((nb * cols) as i32).i(total as i32))?;
                 let a = Args::new().p(wf).p(xf).p(y).i(rows as i32).i(cols as i32).i(nbp as i32).i(nb as i32);
+                if let Some(gt) = self.gemm_t.filter(|_| cols % 32 == 0) {
+                    return self.launch(gt, ((rows as u32).div_ceil(128), (nbp as u32).div_ceil(64)), 256, a);
+                }
                 return self.launch(gm, ((rows as u32).div_ceil(64), (nbp as u32).div_ceil(64)), 128, a);
             }
         }

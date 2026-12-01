@@ -115,3 +115,87 @@ extern "C" __global__ void gemm_f16(const __half* w, const __half* x, float* y, 
             __syncwarp();
         }
 }
+
+// Tiled version: a block (8 warps) makes a 128 x 64 tile of C; 32-wide slices of W and X go through shared memory
+// (16-byte loads, double-buffered: the next slice is read from GPU memory while the tensor cores work on this one),
+// and each warp multiplies a 32 x 32 part from shared memory. rows % 16 == 0, cols % 32 == 0.
+#define GT_M 128
+#define GT_N 64
+#define GT_K 32
+#define GT_LD (GT_K + 8)
+extern "C" __global__ void __launch_bounds__(256) gemm_f16_t(const __half* w, const __half* x, float* y, int rows, int cols,
+                                                             int nbp, int nb) {
+    __shared__ __align__(32) __half as[2][GT_M * GT_LD];
+    __shared__ __align__(32) __half bs[2][GT_N * GT_LD];
+    const int tid = threadIdx.x, warp = tid >> 5;
+    const int m0 = blockIdx.x * GT_M, n0 = blockIdx.y * GT_N;
+    const int wm = (warp & 3) * 32, wn = (warp >> 2) * 32;
+    // this thread's 16-byte pieces: A has 128 rows x 4 pieces (2 per thread), B 64 rows x 4 (1 per thread)
+    uint4 ra[2], rb;
+    auto fetch = [&](int k) {
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const int p = tid + t * 256, r = p >> 2, c = (p & 3) * 8;
+            ra[t] = (m0 + r < rows) ? *(const uint4*)(w + (size_t)(m0 + r) * cols + k + c) : make_uint4(0, 0, 0, 0);
+        }
+        const int r = tid >> 2, c = (tid & 3) * 8;
+        rb = (n0 + r < nbp) ? *(const uint4*)(x + (size_t)(n0 + r) * cols + k + c) : make_uint4(0, 0, 0, 0);
+    };
+    auto stash = [&](int buf) {
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const int p = tid + t * 256, r = p >> 2, c = (p & 3) * 8;
+            *(uint4*)(&as[buf][r * GT_LD + c]) = ra[t];
+        }
+        const int r = tid >> 2, c = (tid & 3) * 8;
+        *(uint4*)(&bs[buf][r * GT_LD + c]) = rb;
+    };
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) wmma::fill_fragment(acc[i][j], 0.f);
+    fetch(0);
+    stash(0);
+    __syncthreads();
+    int buf = 0;
+    for (int k = 0; k < cols; k += GT_K) {
+        const bool more = k + GT_K < cols;
+        if (more) fetch(k + GT_K);
+#pragma unroll
+        for (int kk = 0; kk < GT_K; kk += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a[2];
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) wmma::load_matrix_sync(a[i], &as[buf][(wm + 16 * i) * GT_LD + kk], GT_LD);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) wmma::load_matrix_sync(b[j], &bs[buf][(wn + 16 * j) * GT_LD + kk], GT_LD);
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int j = 0; j < 2; ++j) wmma::mma_sync(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        if (more) {
+            stash(buf ^ 1);
+            __syncthreads();
+            buf ^= 1;
+        }
+    }
+    // out through shared memory (the A buffers), keeping only real tokens (< nb) and rows
+    __syncthreads();
+    float* t = (float*)&as[0][0] + warp * 256;
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int r = m0 + wm + 16 * i, bb = n0 + wn + 16 * j;
+            if (r >= rows || bb >= nb) continue;
+            wmma::store_matrix_sync(t, acc[i][j], 16, wmma::mem_col_major);
+            __syncwarp();
+            for (int e = tid & 31; e < 256; e += 32) {
+                const int ri = e & 15, bj = e >> 4;
+                if (bb + bj < nb) y[(size_t)(bb + bj) * rows + r + ri] = t[e];
+            }
+            __syncwarp();
+        }
+}
