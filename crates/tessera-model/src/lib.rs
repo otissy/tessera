@@ -359,6 +359,22 @@ impl Model {
         };
         let granite = arch == Arch::Granite;
         let gemma2_27b = arch == Arch::Gemma2 && n_layer == 46;
+        let emb_scale = if gemma {
+            Some((n_embd as f32).sqrt())
+        } else if granite {
+            f("embedding_scale")
+        } else {
+            None
+        };
+        let attn_scale = match (granite, f("attention.scale")) {
+            (true, Some(s)) => s,
+            _ if gemma2_27b => 1.0 / ((n_embd / n_head) as f32).sqrt(),
+            _ => 1.0 / (head_dim as f32).sqrt(),
+        };
+        let attn_softcap = f("attn_logit_softcapping").filter(|v| *v > 0.0);
+        let final_softcap = f("final_logit_softcapping").filter(|v| *v > 0.0);
+        let residual_scale = if granite { f("residual_scale").unwrap_or(1.0) } else { 1.0 };
+        let logit_scale = if granite { f("logit_scale").unwrap_or(1.0) } else { 1.0 };
         Ok(Model {
             map,
             gguf,
@@ -370,23 +386,13 @@ impl Model {
             output_norm,
             rope_freqs,
             layers,
-            emb_scale: if gemma {
-                Some((n_embd as f32).sqrt())
-            } else if granite {
-                f("embedding_scale")
-            } else {
-                None
-            },
+            emb_scale,
             gelu: gemma,
-            attn_scale: match (granite, f("attention.scale")) {
-                (true, Some(s)) => s,
-                _ if gemma2_27b => 1.0 / ((n_embd / n_head) as f32).sqrt(),
-                _ => 1.0 / (head_dim as f32).sqrt(),
-            },
-            attn_softcap: f("attn_logit_softcapping").filter(|v| *v > 0.0),
-            final_softcap: f("final_logit_softcapping").filter(|v| *v > 0.0),
-            residual_scale: if granite { f("residual_scale").unwrap_or(1.0) } else { 1.0 },
-            logit_scale: if granite { f("logit_scale").unwrap_or(1.0) } else { 1.0 },
+            attn_scale,
+            attn_softcap,
+            final_softcap,
+            residual_scale,
+            logit_scale,
             qk_norm_full,
             gpu: None,
             gpu_layers: 0,
