@@ -25,9 +25,14 @@ pub enum Arch {
     Qwen3,
     Qwen3Moe,
     Gemma3,
+    Gemma2,
+    Phi3,
+    Granite,
+    Olmo2,
+    SmolLM3,
 }
 
-pub const SUPPORTED: &str = "llama (incl. Mixtral-style MoE), qwen2, qwen3, qwen3moe, gemma3";
+pub const SUPPORTED: &str = "llama (incl. Mixtral-style MoE), qwen2, qwen3, qwen3moe, gemma2, gemma3, phi3, granite, olmo2, smollm3";
 
 impl Arch {
     fn from_name(s: &str) -> Option<Arch> {
@@ -37,13 +42,18 @@ impl Arch {
             "qwen3" => Arch::Qwen3,
             "qwen3moe" => Arch::Qwen3Moe,
             "gemma3" => Arch::Gemma3,
+            "gemma2" => Arch::Gemma2,
+            "phi3" => Arch::Phi3,
+            "granite" => Arch::Granite,
+            "olmo2" => Arch::Olmo2,
+            "smollm3" => Arch::SmolLM3,
             _ => return None,
         })
     }
 
     /// GGUF stores Llama's Q/K so that neighbouring values form rotary pairs; the others use the NeoX half split.
     fn neox(self) -> bool {
-        self != Arch::Llama
+        !matches!(self, Arch::Llama | Arch::Granite | Arch::Olmo2 | Arch::SmolLM3)
     }
 }
 
@@ -82,6 +92,12 @@ struct TRef {
 }
 
 impl TRef {
+    /// Rows r0..r0+n of the matrix (fused tensors: Q/K/V, gate/up).
+    fn rows_range(self, r0: usize, n: usize) -> TRef {
+        let rb = self.len / self.rows;
+        TRef { start: self.start + r0 * rb, len: n * rb, ty: self.ty, rows: n, cols: self.cols, dev: None }
+    }
+
     /// Expert `e` of a 3-D expert tensor (experts stored one after another).
     fn expert(self, e: usize, n: usize) -> TRef {
         let (rows, len) = (self.rows / n, self.len / n);
@@ -96,7 +112,8 @@ enum Ffn {
 }
 
 struct Layer {
-    attn_norm: Vec<f32>,
+    /// norm before attention / feed-forward (OLMo 2 has none: it normalises after)
+    attn_norm: Option<Vec<f32>>,
     wq: TRef,
     wk: TRef,
     wv: TRef,
@@ -107,11 +124,15 @@ struct Layer {
     q_norm: Option<Vec<f32>>,
     k_norm: Option<Vec<f32>>,
     attn_post_norm: Option<Vec<f32>>,
-    ffn_norm: Vec<f32>,
+    ffn_norm: Option<Vec<f32>>,
     ffn_post_norm: Option<Vec<f32>>,
     ffn: Ffn,
+    /// attention output bias (Granite)
+    bo: Option<Vec<f32>>,
     /// sliding-window attention layer
     swa: bool,
+    /// rotary embedding on this layer (SmolLM3 skips every 4th)
+    rope: bool,
 }
 
 pub struct Model {
@@ -130,6 +151,14 @@ pub struct Model {
     /// GELU (tanh) instead of SiLU in the gated feed-forward
     gelu: bool,
     attn_scale: f32,
+    /// tanh soft-capping of attention scores / final logits (Gemma 2)
+    attn_softcap: Option<f32>,
+    final_softcap: Option<f32>,
+    /// Granite: residual branches scaled, logits divided
+    residual_scale: f32,
+    logit_scale: f32,
+    /// Q/K norm over the whole vector instead of per head (OLMo 2)
+    qk_norm_full: bool,
     gpu: Option<Arc<dyn Backend>>,
     /// layers whose weights are on the GPU (the first `gpu_layers`), and whether the output matrix is
     pub gpu_layers: usize,
@@ -201,7 +230,7 @@ impl Model {
         }
         let n_expert = u("expert_count").unwrap_or(0);
         let n_expert_used = u("expert_used_count").unwrap_or(0);
-        let gemma = arch == Arch::Gemma3;
+        let gemma = matches!(arch, Arch::Gemma3 | Arch::Gemma2);
         let rope_pos_scale = match gguf.arch_key("rope.scaling.type").and_then(|v| v.as_str()) {
             Some("linear") => f("rope.scaling.factor").filter(|v| *v > 0.0).map_or(1.0, |v| 1.0 / v),
             _ => 1.0,
@@ -225,12 +254,25 @@ impl Model {
             ctx_train: u("context_length").unwrap_or(4096),
             n_expert,
             n_expert_used,
-            window: if gemma { u("attention.sliding_window") } else { None },
-            rope_base_swa: 10000.0,
+            window: match arch {
+                Arch::Gemma3 => u("attention.sliding_window"),
+                Arch::Gemma2 => Some(u("attention.sliding_window").unwrap_or(4096)),
+                Arch::Olmo2 => u("attention.sliding_window").filter(|w| *w > 0),
+                _ => None,
+            },
+            rope_base_swa: f("rope.freq_base_swa").unwrap_or(if arch == Arch::Gemma3 { 10000.0 } else { f("rope.freq_base").unwrap_or(10000.0) }),
             rope_pos_scale,
         };
         let q_dim = n_head * head_dim;
         let kv_dim = n_head_kv * head_dim;
+        // sliding-window layers: (i % p) < p - 1 (Gemma 3: 5 of 6, Gemma 2: every other, OLMo 3: 3 of 4)
+        let swa_pattern = match arch {
+            Arch::Gemma3 => 6,
+            Arch::Gemma2 => 2,
+            _ => 4,
+        };
+        let n_ff_key = u("feed_forward_length").unwrap_or(0);
+        let mut qk_norm_full = false;
         let mut layers = Vec::with_capacity(n_layer);
         for i in 0..n_layer {
             let t = |s: &str| format!("blk.{i}.{s}");
@@ -245,31 +287,60 @@ impl Model {
                 }
                 Ffn::Moe { router, gate, up, down }
             } else {
-                let (gate, up, down) = (m.tref(&t("ffn_gate.weight"))?, m.tref(&t("ffn_up.weight"))?, m.tref(&t("ffn_down.weight"))?);
+                let (gate, up, down) = if gguf.tensor(&t("ffn_gate.weight")).is_some() {
+                    (m.tref(&t("ffn_gate.weight"))?, m.tref(&t("ffn_up.weight"))?, m.tref(&t("ffn_down.weight"))?)
+                } else {
+                    // gate and up in one tensor (Phi-3): the first half of the rows is the gate
+                    let both = m.tref(&t("ffn_up.weight"))?;
+                    let ff = both.rows / 2;
+                    if both.rows != 2 * ff || (n_ff_key != 0 && ff != n_ff_key) {
+                        return Err(format!("layer {i}: fused ffn_up has {} rows", both.rows));
+                    }
+                    (both.rows_range(0, ff), both.rows_range(ff, ff), m.tref(&t("ffn_down.weight"))?)
+                };
                 let ff = gate.rows;
                 if gate.cols != n_embd || up.rows != ff || up.cols != n_embd || down.rows != n_embd || down.cols != ff {
                     return Err(format!("layer {i}: feed-forward tensors have unexpected shapes"));
                 }
                 Ffn::Dense { gate, up, down }
             };
+            // Q, K and V in one tensor (Phi-3)
+            let (wq, wk, wv) = if gguf.tensor(&t("attn_qkv.weight")).is_some() {
+                let qkv = m.mat(&t("attn_qkv.weight"), q_dim + 2 * kv_dim, n_embd)?;
+                (qkv.rows_range(0, q_dim), qkv.rows_range(q_dim, kv_dim), qkv.rows_range(q_dim + kv_dim, kv_dim))
+            } else {
+                (m.mat(&t("attn_q.weight"), q_dim, n_embd)?, m.mat(&t("attn_k.weight"), kv_dim, n_embd)?, m.mat(&t("attn_v.weight"), kv_dim, n_embd)?)
+            };
+            let attn_norm = m.opt_vec(&t("attn_norm.weight"), n_embd)?;
+            let ffn_norm = m.opt_vec(&t("ffn_norm.weight"), n_embd)?;
+            if arch != Arch::Olmo2 && (attn_norm.is_none() || ffn_norm.is_none()) {
+                return Err(format!("layer {i} has no attn_norm / ffn_norm"));
+            }
+            // Q/K norm per head, or over the whole vector (OLMo 2)
+            let qn_len = gguf.tensor(&t("attn_q_norm.weight")).map(|x| x.n_elements() as usize);
+            let full = qn_len == Some(q_dim) && q_dim != head_dim;
             layers.push(Layer {
-                attn_norm: m.vec(&t("attn_norm.weight"), n_embd)?,
-                wq: m.mat(&t("attn_q.weight"), q_dim, n_embd)?,
-                wk: m.mat(&t("attn_k.weight"), kv_dim, n_embd)?,
-                wv: m.mat(&t("attn_v.weight"), kv_dim, n_embd)?,
+                attn_norm,
+                wq,
+                wk,
+                wv,
                 wo: m.mat(&t("attn_output.weight"), n_embd, q_dim)?,
                 bq: m.opt_vec(&t("attn_q.bias"), q_dim)?,
                 bk: m.opt_vec(&t("attn_k.bias"), kv_dim)?,
                 bv: m.opt_vec(&t("attn_v.bias"), kv_dim)?,
-                q_norm: m.opt_vec(&t("attn_q_norm.weight"), head_dim)?,
-                k_norm: m.opt_vec(&t("attn_k_norm.weight"), head_dim)?,
+                q_norm: m.opt_vec(&t("attn_q_norm.weight"), if full { q_dim } else { head_dim })?,
+                k_norm: m.opt_vec(&t("attn_k_norm.weight"), if full { kv_dim } else { head_dim })?,
                 attn_post_norm: m.opt_vec(&t("post_attention_norm.weight"), n_embd)?,
-                ffn_norm: m.vec(&t("ffn_norm.weight"), n_embd)?,
+                ffn_norm,
                 ffn_post_norm: m.opt_vec(&t("post_ffw_norm.weight"), n_embd)?,
                 ffn,
-                // Gemma 3: five sliding-window layers, then one full-attention layer
-                swa: hp.window.is_some() && (i + 1) % 6 != 0,
+                bo: m.opt_vec(&t("attn_output.bias"), n_embd)?,
+                swa: hp.window.is_some() && (i % swa_pattern) < swa_pattern - 1,
+                rope: arch != Arch::SmolLM3 || (i + 1) % 4 != 0,
             });
+            if full {
+                qk_norm_full = true;
+            }
         }
         if hp.n_ff == 0 {
             hp.n_ff = match &layers[0].ffn {
@@ -281,7 +352,13 @@ impl Model {
             return Err("embedding / output tensors don't match the embedding length".into());
         }
         let output_norm = m.vec("output_norm.weight", n_embd)?;
-        let rope_freqs = m.opt_vec("rope_freqs.weight", hp.rope_dims / 2)?;
+        // frequency factors: Llama 3.1 rope_freqs, Phi-3 longrope (short factors: contexts within the original length)
+        let rope_freqs = match m.opt_vec("rope_freqs.weight", hp.rope_dims / 2)? {
+            Some(v) => Some(v),
+            None => m.opt_vec("rope_factors_short.weight", hp.rope_dims / 2)?,
+        };
+        let granite = arch == Arch::Granite;
+        let gemma2_27b = arch == Arch::Gemma2 && n_layer == 46;
         Ok(Model {
             map,
             gguf,
@@ -293,9 +370,24 @@ impl Model {
             output_norm,
             rope_freqs,
             layers,
-            emb_scale: gemma.then(|| (n_embd as f32).sqrt()),
+            emb_scale: if gemma {
+                Some((n_embd as f32).sqrt())
+            } else if granite {
+                f("embedding_scale")
+            } else {
+                None
+            },
             gelu: gemma,
-            attn_scale: 1.0 / (head_dim as f32).sqrt(),
+            attn_scale: match (granite, f("attention.scale")) {
+                (true, Some(s)) => s,
+                _ if gemma2_27b => 1.0 / ((n_embd / n_head) as f32).sqrt(),
+                _ => 1.0 / (head_dim as f32).sqrt(),
+            },
+            attn_softcap: f("attn_logit_softcapping").filter(|v| *v > 0.0),
+            final_softcap: f("final_logit_softcapping").filter(|v| *v > 0.0),
+            residual_scale: if granite { f("residual_scale").unwrap_or(1.0) } else { 1.0 },
+            logit_scale: if granite { f("logit_scale").unwrap_or(1.0) } else { 1.0 },
+            qk_norm_full,
             gpu: None,
             gpu_layers: 0,
             gpu_output: false,
@@ -343,7 +435,15 @@ impl Model {
         }
         // the backend runs whole layers: the uploaded (dense) layers run fully on the GPU, the rest on the CPU, with
         // one hop of the activations in between (Strata-style split)
-        let graph_n = self.layers[..self.gpu_layers].iter().take_while(|l| matches!(l.ffn, Ffn::Dense { .. })).count();
+        let plain = self.attn_softcap.is_none() && self.final_softcap.is_none() && self.residual_scale == 1.0 && self.logit_scale == 1.0 && !self.qk_norm_full;
+        let graph_n = if plain {
+            self.layers[..self.gpu_layers]
+                .iter()
+                .take_while(|l| matches!(l.ffn, Ffn::Dense { .. }) && l.attn_norm.is_some() && l.ffn_norm.is_some() && l.rope && l.bo.is_none())
+                .count()
+        } else {
+            0
+        };
         if graph_n > 0 && std::env::var_os("TESSERA_NO_FULL_GPU").is_none() {
             if let Some(gr) = g.graph() {
                 let put = |v: &[f32]| -> Result<DevF> {
@@ -355,8 +455,8 @@ impl Model {
                 let mut layers = Vec::with_capacity(graph_n);
                 for l in &self.layers[..graph_n] {
                     layers.push(GpuLayer {
-                        attn_norm: put(&l.attn_norm)?,
-                        ffn_norm: put(&l.ffn_norm)?,
+                        attn_norm: put(l.attn_norm.as_deref().unwrap())?,
+                        ffn_norm: put(l.ffn_norm.as_deref().unwrap())?,
                         q_norm: opt(&l.q_norm)?,
                         k_norm: opt(&l.k_norm)?,
                         attn_post: opt(&l.attn_post_norm)?,
@@ -728,8 +828,13 @@ impl<'m> Session<'m> {
         for (l, layer) in m.layers.iter().enumerate().skip(start) {
             // attention
             for (b, a) in acts.iter_mut().enumerate() {
-                ops::rms_norm(&x[b * ne..(b + 1) * ne], &layer.attn_norm, eps, &mut xn);
-                a.set(&xn);
+                match &layer.attn_norm {
+                    Some(w) => {
+                        ops::rms_norm(&x[b * ne..(b + 1) * ne], w, eps, &mut xn);
+                        a.set(&xn);
+                    }
+                    None => a.set(&x[b * ne..(b + 1) * ne]),
+                }
             }
             clock.lap("other");
             {
@@ -746,13 +851,23 @@ impl<'m> Session<'m> {
                 add(kb, layer.bk.as_deref());
                 add(vb, layer.bv.as_deref());
                 if let Some(w) = &layer.q_norm {
-                    qb.chunks_exact_mut(hd).for_each(|h| ops::rms_norm_inplace(h, w, eps));
+                    if m.qk_norm_full {
+                        ops::rms_norm_inplace(qb, w, eps);
+                    } else {
+                        qb.chunks_exact_mut(hd).for_each(|h| ops::rms_norm_inplace(h, w, eps));
+                    }
                 }
                 if let Some(w) = &layer.k_norm {
-                    kb.chunks_exact_mut(hd).for_each(|h| ops::rms_norm_inplace(h, w, eps));
+                    if m.qk_norm_full {
+                        ops::rms_norm_inplace(kb, w, eps);
+                    } else {
+                        kb.chunks_exact_mut(hd).for_each(|h| ops::rms_norm_inplace(h, w, eps));
+                    }
                 }
-                qb.chunks_exact_mut(hd).for_each(|h| ops::rope_with(h, &tabs[b], neox));
-                kb.chunks_exact_mut(hd).for_each(|h| ops::rope_with(h, &tabs[b], neox));
+                if layer.rope {
+                    qb.chunks_exact_mut(hd).for_each(|h| ops::rope_with(h, &tabs[b], neox));
+                    kb.chunks_exact_mut(hd).for_each(|h| ops::rope_with(h, &tabs[b], neox));
+                }
                 let pos = pos0 + b;
                 self.k_cache[l][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(kb);
                 self.v_cache[l][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(vb);
@@ -761,6 +876,7 @@ impl<'m> Session<'m> {
             {
                 let (kc, vc, qr) = (&self.k_cache[l], &self.v_cache[l], &q);
                 let window = if layer.swa { hp.window } else { None };
+                let softcap = m.attn_softcap;
                 let out = SharedMut::new(&mut att);
                 pool.run(nb * hp.n_head, &|task| {
                     let (b, h) = (task / hp.n_head, task % hp.n_head);
@@ -772,6 +888,9 @@ impl<'m> Session<'m> {
                     for (i, s) in scores.iter_mut().enumerate() {
                         let off = (first + i) * kv_dim + kh * hd;
                         *s = quant::dot(qh, &kc[off..off + hd]) * scale;
+                    }
+                    if let Some(cap) = softcap {
+                        scores.iter_mut().for_each(|s| *s = cap * (*s / cap).tanh());
                     }
                     ops::softmax(&mut scores);
                     // SAFETY: each (b, h) task writes its own head slice
@@ -792,15 +911,26 @@ impl<'m> Session<'m> {
             clock.lap("other");
             m.mm(layer.wo, &acts.iter().collect::<Vec<_>>(), &mut o)?;
             clock.lap("matmul o");
+            if let Some(bo) = &layer.bo {
+                o.chunks_exact_mut(ne).for_each(|r| add(r, Some(&bo[..])));
+            }
             if let Some(w) = &layer.attn_post_norm {
                 o.chunks_exact_mut(ne).for_each(|r| ops::rms_norm_inplace(r, w, eps));
+            }
+            if m.residual_scale != 1.0 {
+                o.iter_mut().for_each(|v| *v *= m.residual_scale);
             }
             add(&mut x, Some(&o[..]));
 
             // feed-forward
             for (b, a) in acts.iter_mut().enumerate() {
-                ops::rms_norm(&x[b * ne..(b + 1) * ne], &layer.ffn_norm, eps, &mut xn);
-                a.set(&xn);
+                match &layer.ffn_norm {
+                    Some(w) => {
+                        ops::rms_norm(&x[b * ne..(b + 1) * ne], w, eps, &mut xn);
+                        a.set(&xn);
+                    }
+                    None => a.set(&x[b * ne..(b + 1) * ne]),
+                }
             }
             clock.lap("other");
             match &layer.ffn {
@@ -817,6 +947,9 @@ impl<'m> Session<'m> {
             if let Some(w) = &layer.ffn_post_norm {
                 o.chunks_exact_mut(ne).for_each(|r| ops::rms_norm_inplace(r, w, eps));
             }
+            if m.residual_scale != 1.0 {
+                o.iter_mut().for_each(|v| *v *= m.residual_scale);
+            }
             add(&mut x, Some(&o[..]));
         }
         // logits only for the last token
@@ -824,6 +957,12 @@ impl<'m> Session<'m> {
         ops::rms_norm(last, &m.output_norm, eps, &mut xn);
         clock.lap("other");
         m.mm(m.output, &[&Act::new(&xn)], &mut self.logits)?;
+        if m.logit_scale != 1.0 {
+            self.logits.iter_mut().for_each(|v| *v /= m.logit_scale);
+        }
+        if let Some(cap) = m.final_softcap {
+            self.logits.iter_mut().for_each(|v| *v = cap * (*v / cap).tanh());
+        }
         clock.lap("output");
         self.pos += nb;
         Ok(())

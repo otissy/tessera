@@ -1,0 +1,45 @@
+# Same text as llama.cpp for more architectures (bigger models, so a separate workflow, run when model code changes).
+name: archs
+on:
+  push:
+    paths:
+      - "crates/tessera-model/**"
+      - "crates/tessera-tokenizer/**"
+      - "crates/tessera-cpu/**"
+      - "tools/parity.py"
+      - ".github/workflows/archs.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: gemma2, url: "bartowski/gemma-2-2b-it-GGUF/resolve/main/gemma-2-2b-it-Q4_K_M.gguf" }
+          - { arch: phi3, url: "bartowski/microsoft_Phi-4-mini-instruct-GGUF/resolve/main/microsoft_Phi-4-mini-instruct-Q4_K_M.gguf" }
+          - { arch: granite, url: "ibm-granite/granite-3.3-2b-instruct-GGUF/resolve/main/granite-3.3-2b-instruct-Q4_K_M.gguf" }
+          - { arch: olmo2, url: "allenai/OLMo-2-0425-1B-Instruct-GGUF/resolve/main/OLMo-2-0425-1B-Instruct-Q4_K_M.gguf" }
+          - { arch: smollm3, url: "ggml-org/SmolLM3-3B-GGUF/resolve/main/SmolLM3-Q4_K_M.gguf" }
+    env:
+      LLAMA_BUILD: b12870
+    name: parity ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p tessera-llm
+      - name: model
+        run: mkdir -p models && curl -sfL --retry 3 -o models/m.gguf "https://huggingface.co/${{ matrix.url }}" && ls -la models
+      - name: llama.cpp
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$LLAMA_BUILD" -R ggml-org/llama.cpp -p "llama-$LLAMA_BUILD-bin-ubuntu-x64.tar.gz" -O llama.tgz
+          mkdir -p llama && tar -xzf llama.tgz -C llama
+          echo "LLAMA_DIR=$(dirname "$(find "$PWD/llama" -name llama-tokenize -type f | head -1)")" >> "$GITHUB_ENV"
+      - name: compare
+        run: python3 tools/parity.py "$LLAMA_DIR" target/release/tessera "models/m.gguf:The capital of France is"
