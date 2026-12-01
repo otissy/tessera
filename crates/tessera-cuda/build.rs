@@ -1,6 +1,7 @@
 //! Kernels: nvcc compiles kernels/*.cu to PTX when it's installed; otherwise the checked-in kernels/*.ptx are used
 //! (CI regenerates them), so builds without the CUDA toolkit still get the kernels.
-//! matvec.cu -> compute_61 (every GPU from Pascal on), gemm.cu -> compute_70 (tensor cores, Volta and newer).
+//! matvec.cu -> compute_61 (every GPU from Pascal on), gemm.cu -> compute_70 (tensor cores, Volta and newer),
+//! mmq.cu -> compute_80 (int8 tensor cores, Ampere and newer).
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -29,4 +30,5 @@ fn main() {
     let nvcc = std::env::var("NVCC").unwrap_or_else(|_| "nvcc".into());
     ptx(&nvcc, "matvec", "compute_61", &out);
     ptx(&nvcc, "gemm", "compute_70", &out);
+    ptx(&nvcc, "mmq", "compute_80", &out);
 }

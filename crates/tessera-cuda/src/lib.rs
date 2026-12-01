@@ -19,6 +19,8 @@ type CuDevPtr = u64;
 pub const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/matvec.ptx"));
 /// Tensor-core kernels (kernels/gemm.cu, compute_70); empty when not built.
 pub const GEMM_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/gemm.ptx"));
+/// int8 tensor-core kernels (kernels/mmq.cu, compute_80); empty when not built.
+pub const MMQ_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mmq.ptx"));
 
 macro_rules! api {
     ($($name:ident : fn($($arg:ty),*);)*) => {
@@ -185,6 +187,12 @@ pub struct Cuda {
     flash_tc: Vec<(usize, CuFunction)>,
     /// tensor-core GEMM straight from the quantised weights (no unpack pass), per format
     gemm_q: Vec<(GgmlType, CuFunction)>,
+    /// int8 tensor cores (Ampere+): token quantiser and products per format; scratch (xq, xd, xs, capacity in values)
+    /// and which activation it holds
+    mmq_quant: Option<CuFunction>,
+    mmq: Vec<(GgmlType, CuFunction)>,
+    mmq_buf: Mutex<(u64, u64, u64, usize)>,
+    mmq_src: Mutex<Option<(u64, usize)>>,
     /// unpack to f16, 16 values per thread
     deq16: Vec<(GgmlType, CuFunction)>,
     f16s: Mutex<(u64, usize, u64, usize)>,
@@ -362,6 +370,25 @@ impl Cuda {
                     }
                 }
             }
+            // int8 tensor cores (Ampere and newer): a third module; older GPUs can't load it
+            let (mut mmq_quant, mut mmq) = (None, Vec::new());
+            if !MMQ_PTX.trim().is_empty() && std::env::var_os("TESSERA_CUDA_NO_MMQ").is_none() {
+                let src = std::ffi::CString::new(MMQ_PTX).map_err(|_| "PTX contains a zero byte")?;
+                let mut mm = std::ptr::null_mut();
+                if (api.cuModuleLoadData)(&mut mm, src.as_ptr() as *const c_void) == 0 {
+                    let g3 = |k: &str| {
+                        let mut f = std::ptr::null_mut();
+                        let kn = std::ffi::CString::new(k).unwrap();
+                        ((api.cuModuleGetFunction)(&mut f, mm, kn.as_ptr()) == 0).then_some(f)
+                    };
+                    mmq_quant = g3("quantize_q8_1");
+                    for (ty, k) in [(GgmlType::Q8_0, "q8_0"), (GgmlType::Q4_0, "q4_0"), (GgmlType::Q4K, "q4_k"), (GgmlType::Q5K, "q5_k"), (GgmlType::Q6K, "q6_k")] {
+                        if let Some(f) = g3(&format!("mmq_{k}")) {
+                            mmq.push((ty, f));
+                        }
+                    }
+                }
+            }
             // whole-layer kernels: optional, older PTX may not have them
             let mut ops = Vec::new();
             for k in [
@@ -416,6 +443,12 @@ impl Cuda {
                 names.push((*f, format!("experts dp4a gate+up+glu {ty}")));
             }
             kind(&deq, "unpack ", &mut names);
+            for (ty, f) in &mmq {
+                names.push((*f, format!("mmq {ty} (int8 tensor cores)")));
+            }
+            if let Some(f) = mmq_quant {
+                names.push((f, "quantize_q8_1".to_string()));
+            }
             for (ty, f) in &deq16 {
                 names.push((*f, format!("unpack {ty} (16 per thread)")));
             }
@@ -477,6 +510,10 @@ impl Cuda {
                 gemm_t2,
                 flash_tc,
                 gemm_q,
+                mmq_quant,
+                mmq,
+                mmq_buf: Mutex::new((0, 0, 0, 0)),
+                mmq_src: Mutex::new(None),
                 deq16,
                 f16s: Mutex::new((0, 0, 0, 0)),
                 ops,
@@ -548,6 +585,7 @@ impl Cuda {
     fn launch(&self, f: CuFunction, grid: (u32, u32), block: u32, a: Args) -> Result<(), String> {
         *self.q8_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.q8_y.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.mmq_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.launch_keep(f, grid, block, a)
     }
 
@@ -587,6 +625,28 @@ impl Cuda {
     fn launch_matmul(&self, w: DevMat, ty: GgmlType, rows: usize, cols: usize, x: u64, y: u64, nb: usize) -> Result<(), String> {
         const WARPS: u32 = 4;
         let gx = (rows as u32).div_ceil(WARPS);
+        // 16+ tokens on the int8 tensor cores (Ampere+): tokens rounded to 8 bits once per input, products straight
+        // from the quantised weights
+        if nb >= 16 && cols % 128 == 0 {
+            if let (Some(q), Some(f)) = (self.mmq_quant, self.mmq.iter().find(|(t, _)| *t == ty).map(|(_, f)| *f)) {
+                let n = nb * cols;
+                let mut b = self.mmq_buf.lock().unwrap_or_else(|e| e.into_inner());
+                if b.3 < n {
+                    // grow without freeing (queued or recorded work may still use the old buffers)
+                    let cap = n.next_power_of_two().max(1 << 16);
+                    *b = (self.alloc(cap)?, self.alloc(cap / 32 * 4)?, self.alloc(cap / 32 * 4)?, cap);
+                    self.moved.fetch_add(1, Ordering::Relaxed);
+                }
+                let (xq, xd, xs) = (b.0, b.1, b.2);
+                drop(b);
+                if *self.mmq_src.lock().unwrap_or_else(|e| e.into_inner()) != Some((x, n)) {
+                    self.launch(q, ((n as u32 / 32).div_ceil(4), 1), 128, Args::new().p(x).p(xq).p(xd).p(xs).i(n as i32))?;
+                    *self.mmq_src.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, n));
+                }
+                let a = Args::new().p(self.base(w)).p(xq).p(xd).p(xs).p(y).i(rows as i32).i(cols as i32).i(nb as i32);
+                return self.launch_keep(f, ((rows as u32).div_ceil(64), (nb as u32).div_ceil(64)), 128, a);
+            }
+        }
         // 16 to 64 tokens straight from the quantised weights on the tensor cores (one 64-token tile, so every weight
         // is unpacked once; for more tokens unpacking W to f16 first costs less than unpacking it per tile)
         if (16..=64).contains(&nb) && cols % 32 == 0 {

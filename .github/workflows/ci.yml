@@ -102,7 +102,8 @@ jobs:
           mkdir -p ptx
           nvcc -ptx -O3 -arch=compute_61 -allow-unsupported-compiler crates/tessera-cuda/kernels/matvec.cu -o ptx/matvec.ptx
           nvcc -ptx -O3 -arch=compute_70 -allow-unsupported-compiler crates/tessera-cuda/kernels/gemm.cu -o ptx/gemm.ptx
-          for f in matvec gemm; do
+          nvcc -ptx -O3 -arch=compute_80 -allow-unsupported-compiler crates/tessera-cuda/kernels/mmq.cu -o ptx/mmq.ptx
+          for f in matvec gemm mmq; do
             echo "$f: $(grep -c '^.visible .entry' ptx/$f.ptx) kernels"
             cmp -s ptx/$f.ptx crates/tessera-cuda/kernels/$f.ptx || echo "::warning::crates/tessera-cuda/kernels/$f.ptx is out of date"
           done
