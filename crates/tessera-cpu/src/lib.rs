@@ -4,6 +4,7 @@
 #[cfg(target_arch = "x86_64")]
 mod avx2;
 mod grids;
+pub mod gpu;
 pub mod half;
 mod iquant;
 pub mod ops;

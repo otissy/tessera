@@ -7,6 +7,8 @@ pub mod profile;
 pub mod sample;
 
 use std::path::Path;
+use std::sync::Arc;
+use tessera_cpu::gpu::{Backend, DevMat};
 use tessera_cpu::ops::{self, QMatrix};
 use tessera_cpu::pool::SharedMut;
 use tessera_cpu::qdot::Act;
@@ -75,13 +77,16 @@ struct TRef {
     ty: GgmlType,
     rows: usize,
     cols: usize,
+    /// copy in GPU memory, if this matrix was placed on the GPU
+    dev: Option<DevMat>,
 }
 
 impl TRef {
     /// Expert `e` of a 3-D expert tensor (experts stored one after another).
     fn expert(self, e: usize, n: usize) -> TRef {
         let (rows, len) = (self.rows / n, self.len / n);
-        TRef { start: self.start + e * len, len, ty: self.ty, rows, cols: self.cols }
+        let dev = self.dev.map(|d| DevMat { buf: d.buf, offset: d.offset + e * len });
+        TRef { start: self.start + e * len, len, ty: self.ty, rows, cols: self.cols, dev }
     }
 }
 
@@ -125,12 +130,30 @@ pub struct Model {
     /// GELU (tanh) instead of SiLU in the gated feed-forward
     gelu: bool,
     attn_scale: f32,
+    gpu: Option<Arc<dyn Backend>>,
+    /// layers whose weights are on the GPU (the first `gpu_layers`), and whether the output matrix is
+    pub gpu_layers: usize,
+    pub gpu_output: bool,
 }
 
 type Result<T> = std::result::Result<T, String>;
 
 impl Model {
     pub fn open(path: impl AsRef<Path>) -> Result<Model> {
+        Self::open_with(path, None)
+    }
+
+    /// Open with a GPU: as many layers as fit go to the GPU (in order), then the output matrix; the rest runs on
+    /// the CPU.
+    pub fn open_with(path: impl AsRef<Path>, gpu: Option<Arc<dyn Backend>>) -> Result<Model> {
+        let mut m = Self::load(path)?;
+        if let Some(g) = gpu {
+            m.place(g)?;
+        }
+        Ok(m)
+    }
+
+    fn load(path: impl AsRef<Path>) -> Result<Model> {
         let path = path.as_ref();
         let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let map = Mmap::open(&file).map_err(|e| format!("{}: could not map the file: {e}", path.display()))?;
@@ -253,7 +276,66 @@ impl Model {
             emb_scale: gemma.then(|| (n_embd as f32).sqrt()),
             gelu: gemma,
             attn_scale: 1.0 / (head_dim as f32).sqrt(),
+            gpu: None,
+            gpu_layers: 0,
+            gpu_output: false,
         })
+    }
+
+    /// Upload weights to the GPU while they fit (leaving room for the GPU's own needs).
+    fn place(&mut self, g: Arc<dyn Backend>) -> Result<()> {
+        const RESERVE: u64 = 400 << 20;
+        let mut free = g.free_memory().saturating_sub(RESERVE);
+        let fits = |t: &TRef, free: u64| g.supports(t.ty) && (t.len as u64) <= free;
+        let map = &self.map;
+        let up = |t: &mut TRef, free: &mut u64| -> Result<()> {
+            let buf = g.upload(&map[t.start..t.start + t.len])?;
+            t.dev = Some(DevMat { buf, offset: 0 });
+            *free -= t.len as u64;
+            Ok(())
+        };
+        for layer in self.layers.iter_mut() {
+            let mut ts: Vec<&mut TRef> = vec![&mut layer.wq, &mut layer.wk, &mut layer.wv, &mut layer.wo];
+            match &mut layer.ffn {
+                Ffn::Dense { gate, up, down } => ts.extend([gate, up, down]),
+                Ffn::Moe { router, gate, up, down } => ts.extend([router, gate, up, down]),
+            }
+            let need: u64 = ts.iter().map(|t| t.len as u64).sum();
+            if need > free || !ts.iter().all(|t| fits(t, free)) {
+                break;
+            }
+            for t in ts {
+                up(t, &mut free)?;
+            }
+            self.gpu_layers += 1;
+        }
+        if self.gpu_layers == self.layers.len() && fits(&self.output, free) {
+            let mut o = self.output;
+            up(&mut o, &mut free)?;
+            self.output = o;
+            self.gpu_output = true;
+        }
+        self.gpu = Some(g);
+        Ok(())
+    }
+
+    /// Name of the GPU in use and how much of the model is on it.
+    pub fn gpu_summary(&self) -> Option<String> {
+        let g = self.gpu.as_ref()?;
+        Some(format!("{} | {}/{} layers{} on the GPU", g.name(), self.gpu_layers, self.layers.len(), if self.gpu_output { " + output" } else { "" }))
+    }
+
+    /// out = W x for each activation, on the GPU when W is there.
+    fn mm(&self, t: TRef, xs: &[&Act], out: &mut [f32]) -> Result<()> {
+        if let (Some(d), Some(g)) = (t.dev, &self.gpu) {
+            let mut x = Vec::with_capacity(xs.len() * t.cols);
+            for a in xs {
+                x.extend_from_slice(&a.f);
+            }
+            return g.matmul(d, t.ty, t.rows, t.cols, &x, xs.len(), out);
+        }
+        ops::matmul_refs(&self.qm(t), xs, out);
+        Ok(())
     }
 
     fn qm(&self, t: TRef) -> QMatrix<'_> {
@@ -287,7 +369,7 @@ impl Loader<'_> {
         if start + len > self.map.len() {
             return Err(format!("tensor \"{name}\" reaches past the end of the file"));
         }
-        Ok(TRef { start, len, ty: t.ty, rows, cols })
+        Ok(TRef { start, len, ty: t.ty, rows, cols, dev: None })
     }
 
     fn mat(&self, name: &str, rows: usize, cols: usize) -> Result<TRef> {
@@ -415,9 +497,12 @@ impl<'m> Session<'m> {
                 a.set(&xn);
             }
             clock.lap("other");
-            ops::matmul(&m.qm(layer.wq), &acts, &mut q);
-            ops::matmul(&m.qm(layer.wk), &acts, &mut k);
-            ops::matmul(&m.qm(layer.wv), &acts, &mut v);
+            {
+                let refs: Vec<&Act> = acts.iter().collect();
+                m.mm(layer.wq, &refs, &mut q)?;
+                m.mm(layer.wk, &refs, &mut k)?;
+                m.mm(layer.wv, &refs, &mut v)?;
+            }
             clock.lap("matmul qkv");
             let tabs = if layer.swa { &tables_swa } else { &tables };
             for b in 0..nb {
@@ -470,7 +555,7 @@ impl<'m> Session<'m> {
                 a.set(&att[b * q_dim..(b + 1) * q_dim]);
             }
             clock.lap("other");
-            ops::matmul(&m.qm(layer.wo), &acts, &mut o);
+            m.mm(layer.wo, &acts.iter().collect::<Vec<_>>(), &mut o)?;
             clock.lap("matmul o");
             if let Some(w) = &layer.attn_post_norm {
                 o.chunks_exact_mut(ne).for_each(|r| ops::rms_norm_inplace(r, w, eps));
@@ -486,11 +571,11 @@ impl<'m> Session<'m> {
             match &layer.ffn {
                 Ffn::Dense { gate, up, down } => {
                     let refs: Vec<&Act> = acts.iter().collect();
-                    self.ffn(*gate, *up, *down, &refs, &mut o);
+                    self.ffn(*gate, *up, *down, &refs, &mut o)?;
                     clock.lap("matmul ffn");
                 }
                 Ffn::Moe { router, gate, up, down } => {
-                    self.moe(*router, *gate, *up, *down, &acts, &mut o);
+                    self.moe(*router, *gate, *up, *down, &acts, &mut o)?;
                     clock.lap("moe ffn");
                 }
             }
@@ -503,35 +588,35 @@ impl<'m> Session<'m> {
         let last = &x[(nb - 1) * ne..];
         ops::rms_norm(last, &m.output_norm, eps, &mut xn);
         clock.lap("other");
-        ops::matvec(&m.qm(m.output), &Act::new(&xn), &mut self.logits);
+        m.mm(m.output, &[&Act::new(&xn)], &mut self.logits)?;
         clock.lap("output");
         self.pos += nb;
         Ok(())
     }
 
     /// Gated feed-forward for the given activations: out = down(act(gate x) * up x), one row of `out` per input.
-    fn ffn(&self, gate: TRef, up: TRef, down: TRef, xs: &[&Act], out: &mut [f32]) {
+    fn ffn(&self, gate: TRef, up: TRef, down: TRef, xs: &[&Act], out: &mut [f32]) -> Result<()> {
         let m = self.m;
         let (n, ff) = (xs.len(), gate.rows);
         let mut g = vec![0f32; n * ff];
         let mut u = vec![0f32; n * ff];
-        ops::matmul_refs(&m.qm(gate), xs, &mut g);
-        ops::matmul_refs(&m.qm(up), xs, &mut u);
+        m.mm(gate, xs, &mut g)?;
+        m.mm(up, xs, &mut u)?;
         for (gv, uv) in g.iter_mut().zip(&u) {
             *gv = if m.gelu { ops::gelu(*gv) } else { ops::silu(*gv) } * uv;
         }
         let hs: Vec<Act> = g.chunks_exact(ff).map(Act::new).collect();
         let refs: Vec<&Act> = hs.iter().collect();
-        ops::matmul_refs(&m.qm(down), &refs, out);
+        m.mm(down, &refs, out)
     }
 
     /// Mixture of experts: each token picks its top experts; tokens are grouped per expert so each expert's
     /// weights are read once per batch.
-    fn moe(&self, router: TRef, gate: TRef, up: TRef, down: TRef, acts: &[Act], out: &mut [f32]) {
+    fn moe(&self, router: TRef, gate: TRef, up: TRef, down: TRef, acts: &[Act], out: &mut [f32]) -> Result<()> {
         let hp = &self.m.hp;
         let (nb, ne, n_exp, k) = (acts.len(), hp.n_embd, hp.n_expert, hp.n_expert_used);
         let mut logits = vec![0f32; nb * n_exp];
-        ops::matmul(&self.m.qm(router), acts, &mut logits);
+        self.m.mm(router, &acts.iter().collect::<Vec<_>>(), &mut logits)?;
         // per expert: (token, weight)
         let mut routed: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_exp];
         for (b, l) in logits.chunks_exact_mut(n_exp).enumerate() {
@@ -552,13 +637,14 @@ impl<'m> Session<'m> {
             }
             let xs: Vec<&Act> = toks.iter().map(|&(b, _)| &acts[b]).collect();
             let mut y = vec![0f32; toks.len() * ne];
-            self.ffn(gate.expert(e, n_exp), up.expert(e, n_exp), down.expert(e, n_exp), &xs, &mut y);
+            self.ffn(gate.expert(e, n_exp), up.expert(e, n_exp), down.expert(e, n_exp), &xs, &mut y)?;
             for (&(b, w), yr) in toks.iter().zip(y.chunks_exact(ne)) {
                 for (o, v) in out[b * ne..(b + 1) * ne].iter_mut().zip(yr) {
                     *o += w * v;
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -567,5 +653,20 @@ fn add(x: &mut [f32], b: Option<&[f32]>) {
         for (a, v) in x.iter_mut().zip(b) {
             *a += v;
         }
+    }
+}
+
+/// The GPU to use: TESSERA_GPU=off disables it; otherwise the first NVIDIA GPU if there is one (Vulkan next).
+pub fn gpu_auto() -> (Option<Arc<dyn Backend>>, String) {
+    match std::env::var("TESSERA_GPU").as_deref() {
+        Ok("off") | Ok("cpu") | Ok("none") => return (None, "GPU off (TESSERA_GPU)".into()),
+        _ => {}
+    }
+    match tessera_cuda::Cuda::open(0) {
+        Ok(c) => {
+            let name = c.name();
+            (Some(Arc::new(c)), name)
+        }
+        Err(e) => (None, format!("no GPU: {e}")),
     }
 }

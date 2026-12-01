@@ -100,7 +100,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let path = Path::new(&args[0]);
     let quick = args.iter().any(|a| a == "--quick");
     let (pp, tg) = if quick { (32, 8) } else { (128, 24) };
-    let model = Model::open(path)?;
+    let model = crate::open_model(&args[0])?;
     let n = pool::cpus();
     let mut threads: Vec<usize> = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128].into_iter().filter(|&t| t <= n).collect();
     if !threads.contains(&n) {

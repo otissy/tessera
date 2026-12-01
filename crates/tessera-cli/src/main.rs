@@ -53,7 +53,7 @@ fn main() -> ExitCode {
 /// token, where it ranks in Tessera's own prediction. Rank 1 everywhere = same greedy text; rank 2 with a tiny
 /// probability gap = a near-tie that rounding can flip either way.
 fn check(model: &str, prompt: &str, cont: &str) -> Result<(), String> {
-    let model = Model::open(model)?;
+    let model = open_model(model)?;
     let tok = &model.tokenizer;
     let p = tok.encode(prompt, true, true);
     let full = tok.encode(&format!("{prompt}{cont}"), true, true);
@@ -100,7 +100,7 @@ fn bench(args: &[String]) -> Result<(), String> {
             _ => return Err(format!("unknown option {a}")),
         }
     }
-    let model = Model::open(&args[0])?;
+    let model = open_model(&args[0])?;
     let tuned = if threads_given { None } else { tune::load(Path::new(&args[0])) };
     let mut sess = Session::new(&model, pp + tg + 1, tuned.map_or(threads, |t| t.threads_pp));
     if let Some(t) = &tuned {
@@ -135,6 +135,14 @@ fn bench(args: &[String]) -> Result<(), String> {
         tg as f64 / tg_s
     );
     Ok(())
+}
+
+/// Open a model with the GPU if there is one (TESSERA_GPU=off to stay on the CPU); says where it runs.
+pub(crate) fn open_model(path: &str) -> Result<Model, String> {
+    let (gpu, note) = tessera_model::gpu_auto();
+    let m = Model::open_with(path, gpu)?;
+    eprintln!("tessera: {}", m.gpu_summary().unwrap_or(note));
+    Ok(m)
 }
 
 fn tokenize(model: &str, text: &str) -> Result<(), String> {
@@ -179,7 +187,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let prompt = prompt.ok_or_else(|| format!("no prompt given\n{USAGE}"))?;
 
     let t0 = Instant::now();
-    let model = Model::open(model_path)?;
+    let model = open_model(model_path)?;
     if let Some(w) = &model.tokenizer.warning {
         eprintln!("warning: {w}");
     }

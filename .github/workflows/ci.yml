@@ -83,3 +83,26 @@ jobs:
         run: |
           target/release/tessera tune models/Qwen3-0.6B-Q4_K_M.gguf --quick
           target/release/tessera bench models/Qwen3-0.6B-Q4_K_M.gguf -p 128 -n 32
+
+  # The CUDA kernels must compile; the PTX is handed back as an artifact and checked in (kernels/matvec.ptx) so
+  # builds without the CUDA toolkit (Windows) still carry the kernels. No GPU here: GPU runs happen on a real PC.
+  cuda-kernels:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: nvcc
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nvidia-cuda-toolkit > /dev/null
+          nvcc --version | tail -2
+      - name: compile the kernels to PTX
+        run: |
+          nvcc -ptx -O3 -arch=compute_61 -allow-unsupported-compiler crates/tessera-cuda/kernels/matvec.cu -o matvec.ptx
+          echo "$(grep -c '^.visible .entry' matvec.ptx) kernels, $(wc -c < matvec.ptx) bytes"
+          if cmp -s matvec.ptx crates/tessera-cuda/kernels/matvec.ptx; then echo "checked-in PTX is current"; else echo "::warning::crates/tessera-cuda/kernels/matvec.ptx is out of date"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: matvec-ptx
+          path: matvec.ptx
+          retention-days: 7

@@ -11,3 +11,4 @@ repository.workspace = true
 tessera-gguf = { path = "../tessera-gguf" }
 tessera-cpu = { path = "../tessera-cpu" }
 tessera-tokenizer = { path = "../tessera-tokenizer" }
+tessera-cuda = { path = "../tessera-cuda" }
