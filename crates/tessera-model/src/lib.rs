@@ -315,7 +315,12 @@ impl Model {
             *free -= t.len as u64;
             Ok(())
         };
+        // TESSERA_GPU_LAYERS=N: at most N layers on the GPU (to test the split, or leave VRAM for something else)
+        let max_layers = std::env::var("TESSERA_GPU_LAYERS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
         for layer in self.layers.iter_mut() {
+            if self.gpu_layers >= max_layers {
+                break;
+            }
             let mut ts: Vec<&mut TRef> = vec![&mut layer.wq, &mut layer.wk, &mut layer.wv, &mut layer.wo];
             match &mut layer.ffn {
                 Ffn::Dense { gate, up, down } => ts.extend([gate, up, down]),
@@ -336,9 +341,10 @@ impl Model {
             self.output = o;
             self.gpu_output = true;
         }
-        // everything on the GPU and the backend runs whole layers: move the small vectors there too
-        let dense = self.layers.iter().all(|l| matches!(l.ffn, Ffn::Dense { .. }));
-        if self.gpu_layers == self.layers.len() && self.gpu_output && dense && std::env::var_os("TESSERA_NO_FULL_GPU").is_none() {
+        // the backend runs whole layers: the uploaded (dense) layers run fully on the GPU, the rest on the CPU, with
+        // one hop of the activations in between (Strata-style split)
+        let graph_n = self.layers[..self.gpu_layers].iter().take_while(|l| matches!(l.ffn, Ffn::Dense { .. })).count();
+        if graph_n > 0 && std::env::var_os("TESSERA_NO_FULL_GPU").is_none() {
             if let Some(gr) = g.graph() {
                 let put = |v: &[f32]| -> Result<DevF> {
                     let d = gr.alloc(v.len())?;
@@ -346,8 +352,8 @@ impl Model {
                     Ok(d)
                 };
                 let opt = |v: &Option<Vec<f32>>| -> Result<Option<DevF>> { v.as_deref().map(put).transpose() };
-                let mut layers = Vec::with_capacity(self.layers.len());
-                for l in &self.layers {
+                let mut layers = Vec::with_capacity(graph_n);
+                for l in &self.layers[..graph_n] {
                     layers.push(GpuLayer {
                         attn_norm: put(&l.attn_norm)?,
                         ffn_norm: put(&l.ffn_norm)?,
@@ -376,7 +382,11 @@ impl Model {
             self.gpu_layers,
             self.layers.len(),
             if self.gpu_output { " + output" } else { "" },
-            if self.full_gpu.is_some() { ", whole forward pass there" } else { "" }
+            match &self.full_gpu {
+                Some(g) if g.layers.len() == self.layers.len() && self.gpu_output => ", whole forward pass there".to_string(),
+                Some(g) => format!(", layers 1-{} run fully on the GPU, the rest on the CPU", g.layers.len()),
+                None => String::new(),
+            }
         ))
     }
 
@@ -494,16 +504,15 @@ impl<'m> Session<'m> {
         let hp = &m.hp;
         let kv_dim = hp.n_head_kv * hp.head_dim;
         let gpu = m.full_gpu.as_ref().and_then(|_| Self::gpu_buffers(m, n_ctx).map_err(|e| eprintln!("tessera: GPU buffers failed ({e}), running on the CPU")).ok());
-        let on_gpu = gpu.is_some();
-        let cpu_ctx = if on_gpu { 0 } else { n_ctx };
+        let gpu_n = if gpu.is_some() { m.full_gpu.as_ref().map_or(0, |g| g.layers.len()) } else { 0 };
         Session {
             gpu,
             m,
             n_ctx,
             pos: 0,
             batch: MAX_BATCH,
-            k_cache: (0..hp.n_layer).map(|_| vec![0.0; cpu_ctx * kv_dim]).collect(),
-            v_cache: (0..hp.n_layer).map(|_| vec![0.0; cpu_ctx * kv_dim]).collect(),
+            k_cache: (0..hp.n_layer).map(|l| vec![0.0; if l < gpu_n { 0 } else { n_ctx * kv_dim }]).collect(),
+            v_cache: (0..hp.n_layer).map(|l| vec![0.0; if l < gpu_n { 0 } else { n_ctx * kv_dim }]).collect(),
             logits: vec![0.0; hp.n_vocab],
         }
     }
@@ -515,7 +524,7 @@ impl<'m> Session<'m> {
         let (q_dim, kv_dim) = (hp.n_head * hd, hp.n_head_kv * hd);
         let mut kc = Vec::new();
         let mut vc = Vec::new();
-        for _ in 0..hp.n_layer {
+        for _ in 0..m.full_gpu.as_ref().map_or(0, |g| g.layers.len()) {
             kc.push(gr.alloc(n_ctx * kv_dim)?);
             vc.push(gr.alloc(n_ctx * kv_dim)?);
         }
@@ -561,7 +570,7 @@ impl<'m> Session<'m> {
             if self.gpu.is_some() {
                 self.batch_gpu(chunk)?;
             } else {
-                self.batch_pass(chunk)?;
+                self.batch_pass(chunk, 0, None)?;
             }
         }
         Ok(&self.logits[..])
@@ -579,7 +588,7 @@ impl<'m> Session<'m> {
             return Err(format!("token {t} is outside the vocabulary"));
         }
         let gr = m.gpu.as_ref().and_then(|g| g.graph()).ok_or("no GPU graph")?;
-        let gm = m.full_gpu.as_ref().ok_or("model not fully on the GPU")?;
+        let gm = m.full_gpu.as_ref().ok_or("no GPU layers")?;
         let s = self.gpu.as_ref().unwrap();
         let (ne, hd, eps, pos0) = (hp.n_embd, hp.head_dim, hp.eps, self.pos);
         let (q_dim, kv_dim) = (hp.n_head * hd, hp.n_head_kv * hd);
@@ -638,6 +647,12 @@ impl<'m> Session<'m> {
             }
             gr.add(s.x, s.o, nb * ne)?;
         }
+        if gm.layers.len() < m.layers.len() || !m.gpu_output {
+            // the rest runs on the CPU: one copy of the activations
+            let mut xh = vec![0f32; nb * ne];
+            gr.read(s.x, &mut xh)?;
+            return self.batch_pass(tokens, gm.layers.len(), Some(xh));
+        }
         let last = s.x + ((nb - 1) * ne * 4) as u64;
         gr.rms_norm(last, gm.output_norm, s.xn, ne, 1, eps)?;
         gr.matmul(m.output.dev.expect("on the GPU"), m.output.ty, m.output.rows, m.output.cols, s.xn, s.logits, 1)?;
@@ -646,7 +661,8 @@ impl<'m> Session<'m> {
         Ok(())
     }
 
-    fn batch_pass(&mut self, tokens: &[u32]) -> std::result::Result<(), String> {
+    /// The CPU forward pass from layer `start`; `x0`: the activations entering that layer (else the embeddings).
+    fn batch_pass(&mut self, tokens: &[u32], start: usize, x0: Option<Vec<f32>>) -> std::result::Result<(), String> {
         let m = self.m;
         let hp = &m.hp;
         let nb = tokens.len();
@@ -665,13 +681,19 @@ impl<'m> Session<'m> {
         let freqs = m.rope_freqs.as_deref();
         let pool = tessera_cpu::pool::global();
 
-        let mut x = vec![0f32; nb * ne];
-        for (b, &t) in tokens.iter().enumerate() {
-            m.qm(m.embd).row_f32(t as usize, &mut x[b * ne..(b + 1) * ne]);
-        }
-        if let Some(s) = m.emb_scale {
-            x.iter_mut().for_each(|v| *v *= s);
-        }
+        let mut x = match x0 {
+            Some(v) => v,
+            None => {
+                let mut x = vec![0f32; nb * ne];
+                for (b, &t) in tokens.iter().enumerate() {
+                    m.qm(m.embd).row_f32(t as usize, &mut x[b * ne..(b + 1) * ne]);
+                }
+                if let Some(s) = m.emb_scale {
+                    x.iter_mut().for_each(|v| *v *= s);
+                }
+                x
+            }
+        };
         let mut xn = vec![0f32; ne];
         let mut acts: Vec<Act> = (0..nb).map(|_| Act::new(&[])).collect();
         let mut q = vec![0f32; nb * q_dim];
@@ -689,7 +711,7 @@ impl<'m> Session<'m> {
         let tables_swa: Vec<Vec<(f32, f32)>> = if hp.window.is_some() { (0..nb).map(|b| table(b, hp.rope_base_swa, 1.0)).collect() } else { Vec::new() };
         clock.lap("other");
 
-        for (l, layer) in m.layers.iter().enumerate() {
+        for (l, layer) in m.layers.iter().enumerate().skip(start) {
             // attention
             for (b, a) in acts.iter_mut().enumerate() {
                 ops::rms_norm(&x[b * ne..(b + 1) * ne], &layer.attn_norm, eps, &mut xn);
