@@ -12,7 +12,7 @@ pub const MAX_N: usize = 4;
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
 unsafe fn f16(b: &[u8], o: usize) -> f32 {
-    _cvtsh_ss(u16::from_le_bytes([b[o], b[o + 1]]))
+    _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(u16::from_le_bytes([b[o], b[o + 1]]) as i32)))
 }
 
 #[target_feature(enable = "avx2,fma,f16c")]
