@@ -8,7 +8,7 @@ pub mod sample;
 
 use std::path::Path;
 use std::sync::Arc;
-use tessera_cpu::gpu::{Backend, DevF, DevMat, QkvPost};
+use tessera_cpu::gpu::{Backend, DevF, DevMat, MoePass, QkvPost};
 use tessera_cpu::ops::{self, QMatrix};
 use tessera_cpu::pool::SharedMut;
 use tessera_cpu::qdot::Act;
@@ -445,11 +445,12 @@ impl Model {
         // the backend runs whole layers: the uploaded (dense) layers run fully on the GPU, the rest on the CPU, with
         // one hop of the activations in between (Strata-style split)
         let plain = self.attn_softcap.is_none() && self.final_softcap.is_none() && self.residual_scale == 1.0 && self.logit_scale == 1.0 && !self.qk_norm_full;
+        let ffn_ok = |f: &Ffn| match f {
+            Ffn::Dense { .. } => true,
+            Ffn::Moe { router, gate, up, down } => g.graph().is_some_and(|gr| gr.moe_ok(router.ty, gate.ty, up.ty, down.ty)),
+        };
         let graph_n = if plain {
-            self.layers[..self.gpu_layers]
-                .iter()
-                .take_while(|l| matches!(l.ffn, Ffn::Dense { .. }) && l.attn_norm.is_some() && l.ffn_norm.is_some() && l.rope && l.bo.is_none())
-                .count()
+            self.layers[..self.gpu_layers].iter().take_while(|l| ffn_ok(&l.ffn) && l.attn_norm.is_some() && l.ffn_norm.is_some() && l.bo.is_none()).count()
         } else {
             0
         };
@@ -606,6 +607,17 @@ struct GpuSession {
     u: DevF,
     scratch: DevF,
     logits: DevF,
+    /// mixture-of-experts scratch (see `MoePass`), when the GPU layers have experts
+    moe: Option<MoeBufs>,
+}
+
+struct MoeBufs {
+    logits: DevF,
+    ids: DevF,
+    wts: DevF,
+    g: DevF,
+    u: DevF,
+    y: DevF,
 }
 
 impl<'m> Session<'m> {
@@ -633,7 +645,30 @@ impl<'m> Session<'m> {
         let hp = &m.hp;
         // whole prompts in one GPU pass (weights unpacked once), within ~256 MB of attention scratch
         let cap = (256usize << 20) / (4 * hp.n_head * n_ctx.max(1));
-        let (cap, ne, hd) = (cap.clamp(16, 512), hp.n_embd, hp.head_dim);
+        let (mut cap, ne, hd) = (cap.clamp(16, 512), hp.n_embd, hp.head_dim);
+        let n_gpu = m.full_gpu.as_ref().map_or(0, |g| g.layers.len());
+        let has_moe = m.layers[..n_gpu].iter().any(|l| matches!(l.ffn, Ffn::Moe { .. }));
+        // rows of one expert's gate/up
+        let ff_e = m.layers.iter().find_map(|l| if let Ffn::Moe { gate, .. } = &l.ffn { Some(gate.rows / hp.n_expert.max(1)) } else { None }).unwrap_or(hp.n_ff);
+        if has_moe {
+            // every (token, expert) pair reads its expert's matrices: small passes, and the 8-bit copy of the
+            // inputs stays within the backend's scratch (128 K values)
+            let k = hp.n_expert_used.max(1);
+            cap = ((1usize << 17) / (k * ff_e).max(ne)).clamp(1, 32);
+        }
+        let moe = if has_moe {
+            let k = hp.n_expert_used;
+            Some(MoeBufs {
+                logits: gr.alloc(cap * hp.n_expert)?,
+                ids: gr.alloc(cap * k)?,
+                wts: gr.alloc(cap * k)?,
+                g: gr.alloc(cap * k * ff_e)?,
+                u: gr.alloc(cap * k * ff_e)?,
+                y: gr.alloc(cap * k * ne)?,
+            })
+        } else {
+            None
+        };
         let (q_dim, kv_dim) = (hp.n_head * hd, hp.n_head_kv * hd);
         let mut kc = Vec::new();
         let mut vc = Vec::new();
@@ -658,6 +693,7 @@ impl<'m> Session<'m> {
             u: gr.alloc(cap * hp.n_ff)?,
             scratch: gr.alloc(cap * hp.n_head * n_ctx)?,
             logits: gr.alloc(hp.n_vocab)?,
+            moe,
         })
     }
 
@@ -761,7 +797,6 @@ impl<'m> Session<'m> {
         // the residual add that ends a layer is done together with the next norm
         let mut pending_add = false;
         for (l, (layer, gl)) in m.layers.iter().zip(&gm.layers).enumerate() {
-            let Ffn::Dense { gate, up, down } = &layer.ffn else { return Err("MoE layers don't run fully on the GPU yet".into()) };
             if pending_add {
                 gr.add_rms_norm(s.x, s.o, gl.attn_norm, s.xn, ne, nb, eps)?;
             } else {
@@ -826,12 +861,40 @@ impl<'m> Session<'m> {
             }
             gr.add_rms_norm(s.x, s.o, gl.ffn_norm, s.xn, ne, nb, eps)?;
             let dev = |t: &TRef| (t.dev.expect("on the GPU"), t.ty);
-            if !gr.matmul_glu(dev(gate), dev(up), gate.rows, gate.cols, s.xn, s.g, nb, m.gelu)? {
-                mm(*gate, s.xn, s.g)?;
-                mm(*up, s.xn, s.u)?;
-                gr.glu(s.g, s.u, nb * gate.rows, m.gelu)?;
+            match &layer.ffn {
+                Ffn::Dense { gate, up, down } => {
+                    if !gr.matmul_glu(dev(gate), dev(up), gate.rows, gate.cols, s.xn, s.g, nb, m.gelu)? {
+                        mm(*gate, s.xn, s.g)?;
+                        mm(*up, s.xn, s.u)?;
+                        gr.glu(s.g, s.u, nb * gate.rows, m.gelu)?;
+                    }
+                    mm(*down, s.g, s.o)?;
+                }
+                Ffn::Moe { router, gate, up, down } => {
+                    let b = s.moe.as_ref().ok_or("no expert buffers")?;
+                    gr.moe(&MoePass {
+                        router: dev(router),
+                        gate: dev(gate),
+                        up: dev(up),
+                        down: dev(down),
+                        n_exp: hp.n_expert,
+                        k: hp.n_expert_used,
+                        ne,
+                        n_ff: gate.rows / hp.n_expert,
+                        nb,
+                        mode: 0,
+                        gelu: m.gelu,
+                        x: s.xn,
+                        out: s.o,
+                        logits: b.logits,
+                        ids: b.ids,
+                        wts: b.wts,
+                        g: b.g,
+                        u: b.u,
+                        y: b.y,
+                    })?;
+                }
             }
-            mm(*down, s.g, s.o)?;
             if let Some(w) = gl.ffn_post {
                 gr.rms_norm(s.o, w, s.o, ne, nb, eps)?;
             }

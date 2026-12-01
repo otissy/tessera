@@ -5,7 +5,7 @@
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
-use tessera_cpu::gpu::{Backend, DevF, DevMat, Graph, QkvPost};
+use tessera_cpu::gpu::{Backend, DevF, DevMat, Graph, MoePass, QkvPost};
 use tessera_gguf::GgmlType;
 
 type CuResult = i32;
@@ -159,6 +159,11 @@ pub struct Cuda {
     dp4a: Vec<(GgmlType, CuFunction)>,
     /// the same with gate, up and the GLU in one pass
     dp4a_glu: Vec<(GgmlType, CuFunction)>,
+    /// mixture of experts: products whose matrix is picked by an expert id in GPU memory (f32 and dp4a), and the
+    /// fused gate/up/GLU one
+    mv_id: Vec<(GgmlType, CuFunction)>,
+    dp4a_id: Vec<(GgmlType, CuFunction)>,
+    dp4a_id_glu: Vec<(GgmlType, CuFunction)>,
     /// (activation, length) the 8-bit scratch holds now: q/k/v and gate/up read the same input, quantise it once.
     /// Cleared by every other launch and every copy to the GPU.
     q8_src: Mutex<Option<(u64, usize)>>,
@@ -267,6 +272,13 @@ impl Cuda {
                 ((api.cuModuleGetFunction)(&mut f, module, kn.as_ptr()) == 0).then_some(f)
             };
             let quantize = get("quantize_q8").filter(|_| std::env::var_os("TESSERA_CUDA_NO_DP4A").is_none());
+            let mut mv_id = Vec::new();
+            for (ty, k) in KERNELS {
+                if let Some(f) = get(&k.replacen("mv_", "mv_id_", 1)) {
+                    mv_id.push((*ty, f));
+                }
+            }
+            let (mut dp4a_id, mut dp4a_id_glu) = (Vec::new(), Vec::new());
             let mut dp4a = Vec::new();
             let mut dp4a_glu = Vec::new();
             if quantize.is_some() {
@@ -276,6 +288,12 @@ impl Cuda {
                     }
                     if let Some(f) = get(&format!("mvq_glu_{k}")).filter(|_| std::env::var_os("TESSERA_CUDA_NO_FUSE").is_none()) {
                         dp4a_glu.push((ty, f));
+                    }
+                    if let Some(f) = get(&format!("mvq_id_{k}")) {
+                        dp4a_id.push((ty, f));
+                    }
+                    if let Some(f) = get(&format!("mvq_id_glu_{k}")) {
+                        dp4a_id_glu.push((ty, f));
                     }
                 }
             }
@@ -303,7 +321,7 @@ impl Cuda {
             let mut ops = Vec::new();
             for k in [
                 "rms_norm", "rope", "attention", "add", "add_bias", "glu", "store_kv", "attention2", "rope_x", "store_kv_x", "attention2_x", "flash_attn_64",
-                "flash_attn_128", "flash_attn_256", "flash_combine", "add_rms_norm", "qkv_post",
+                "flash_attn_128", "flash_attn_256", "flash_combine", "add_rms_norm", "qkv_post", "moe_route", "moe_combine",
             ] {
                 let mut f = std::ptr::null_mut();
                 let kn = std::ffi::CString::new(k).unwrap();
@@ -333,6 +351,15 @@ impl Cuda {
             kind(&dp4a, "dp4a ", &mut names);
             for (ty, f) in &dp4a_glu {
                 names.push((*f, format!("dp4a gate+up+glu {ty}")));
+            }
+            for (ty, f) in &mv_id {
+                names.push((*f, format!("experts {ty}")));
+            }
+            for (ty, f) in &dp4a_id {
+                names.push((*f, format!("experts dp4a {ty}")));
+            }
+            for (ty, f) in &dp4a_id_glu {
+                names.push((*f, format!("experts dp4a gate+up+glu {ty}")));
             }
             kind(&deq, "unpack ", &mut names);
             for (f, n) in [(quantize, "quantize_q8"), (to_f16, "to_f16"), (gemm, "gemm_f16 (tensor cores)")] {
@@ -372,6 +399,9 @@ impl Cuda {
                 fast,
                 dp4a,
                 dp4a_glu,
+                mv_id,
+                dp4a_id,
+                dp4a_id_glu,
                 q8_src: Mutex::new(None),
                 quantize,
                 q8: Mutex::new((q8x, q8d, Q8_CAP)),
@@ -749,6 +779,77 @@ impl Graph for Cuda {
         let a = Args::new().p(self.base(gate.0)).p(self.base(up.0)).p(sc.0).p(sc.1).p(y).i(rows as i32).i(cols as i32).i(gelu as i32);
         self.launch(f, ((rows as u32).div_ceil(WARPS), 1), 32 * WARPS, a)?;
         Ok(true)
+    }
+
+    fn moe_ok(&self, router: GgmlType, gate: GgmlType, up: GgmlType, down: GgmlType) -> bool {
+        self.op("moe_route").is_ok()
+            && self.op("moe_combine").is_ok()
+            && self.op("glu").is_ok()
+            && self.supports(router)
+            && [gate, up, down].iter().all(|t| self.mv_id.iter().any(|(u, _)| u == t))
+    }
+
+    fn moe(&self, p: &MoePass) -> Result<(), String> {
+        const WARPS: u32 = 4;
+        let (nb, k) = (p.nb, p.k);
+        let slots = nb * k;
+        if slots > 65535 {
+            return Err("too many tokens for one expert pass".into());
+        }
+        // which experts, with which weights
+        self.launch_matmul(p.router.0, p.router.1, p.n_exp, p.ne, p.x, p.logits, nb)?;
+        let a = Args::new().p(p.logits).p(p.ids).p(p.wts).i(nb as i32).i(p.n_exp as i32).i(k as i32).i(p.mode as i32);
+        self.launch(self.op("moe_route")?, ((nb as u32).div_ceil(WARPS), 1), 32 * WARPS, a)?;
+        let eb = |t: GgmlType, rows: usize, cols: usize| -> i64 { t.bytes_for((rows * cols) as u64).unwrap_or(0) as i64 };
+        let find = |list: &Vec<(GgmlType, CuFunction)>, t: GgmlType| list.iter().find(|(u, _)| *u == t).map(|(_, f)| *f);
+        let q8 = *self.q8.lock().unwrap_or_else(|e| e.into_inner());
+        let quant = self.quantize.filter(|_| std::env::var_os("TESSERA_CUDA_NO_DP4A").is_none());
+        // y = expert(x) for every slot: dp4a when the 8-bit copy fits, else on floats
+        let product = |w: (DevMat, GgmlType), x: DevF, y: DevF, rows: usize, cols: usize, x_div: usize| -> Result<(), String> {
+            let e = eb(w.1, rows, cols);
+            let n_in = slots / x_div * cols;
+            if let (Some(q), Some(f)) = (quant, find(&self.dp4a_id, w.1)) {
+                if n_in <= q8.2 && cols % 32 == 0 {
+                    self.quantize_once(q, x, n_in, q8.0, q8.1)?;
+                    let a = Args::new().p(self.base(w.0)).p(e as u64).p(p.ids).p(q8.0).p(q8.1).p(y).i(rows as i32).i(cols as i32).i(x_div as i32);
+                    return self.launch_keep(f, ((rows as u32).div_ceil(WARPS), slots as u32), 32 * WARPS, a);
+                }
+            }
+            let f = find(&self.mv_id, w.1).ok_or_else(|| format!("no CUDA expert kernel for {}", w.1))?;
+            let a = Args::new().p(self.base(w.0)).p(e as u64).p(p.ids).p(x).p(y).i(rows as i32).i(cols as i32).i(x_div as i32);
+            self.launch(f, ((rows as u32).div_ceil(WARPS), slots as u32), 32 * WARPS, a)
+        };
+        // gate and up (each slot reads its token's input), then the GLU
+        let n_in = nb * p.ne;
+        let fused = (p.gate.1 == p.up.1).then(|| find(&self.dp4a_id_glu, p.gate.1)).flatten();
+        match (quant, fused) {
+            (Some(q), Some(f)) if n_in <= q8.2 && p.ne % 32 == 0 && std::env::var_os("TESSERA_CUDA_NO_FUSE").is_none() => {
+                self.quantize_once(q, p.x, n_in, q8.0, q8.1)?;
+                let e = eb(p.gate.1, p.n_ff, p.ne);
+                let a = Args::new()
+                    .p(self.base(p.gate.0))
+                    .p(self.base(p.up.0))
+                    .p(e as u64)
+                    .p(p.ids)
+                    .p(q8.0)
+                    .p(q8.1)
+                    .p(p.g)
+                    .i(p.n_ff as i32)
+                    .i(p.ne as i32)
+                    .i(k as i32)
+                    .i(p.gelu as i32);
+                self.launch_keep(f, ((p.n_ff as u32).div_ceil(WARPS), slots as u32), 32 * WARPS, a)?;
+            }
+            _ => {
+                product(p.gate, p.x, p.g, p.n_ff, p.ne, k)?;
+                product(p.up, p.x, p.u, p.n_ff, p.ne, k)?;
+                self.glu(p.g, p.u, slots * p.n_ff, p.gelu)?;
+            }
+        }
+        // down (each slot its own input), then the weighted sum per token
+        product(p.down, p.g, p.y, p.ne, p.n_ff, 1)?;
+        let a = Args::new().p(p.y).p(p.wts).p(p.out).i(nb as i32).i(k as i32).i(p.ne as i32);
+        self.launch(self.op("moe_combine")?, (((nb * p.ne) as u32).div_ceil(256), 1), 256, a)
     }
 
     fn set_pos(&self, pos: usize) -> Result<(), String> {

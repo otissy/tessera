@@ -813,3 +813,131 @@ extern "C" __global__ void qkv_post(float* q, const float* k, const float* v, fl
         }
     }
 }
+
+// ---- mixture of experts on the GPU (no trip to the CPU: the chosen experts stay in GPU memory) ----
+
+// Router logits of nb tokens -> the k chosen experts and their weights, one warp per token. Ties go to the lower
+// index (like a stable sort). mode 0: softmax over all experts, weights renormalised over the k chosen (Mixtral,
+// Qwen3-MoE); 1: softmax over all, not renormalised; 2: softmax over the k chosen logits (gpt-oss). n_exp <= 1024.
+extern "C" __global__ void moe_route(const float* logits, int* ids, float* wts, int nb, int n_exp, int k, int mode) {
+    const int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (b >= nb) return;
+    const float* l = logits + (size_t)b * n_exp;
+    float mx = -1e30f;
+    for (int e = lane; e < n_exp; e += 32) mx = fmaxf(mx, l[e]);
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
+    float sum = 0.f;
+    for (int e = lane; e < n_exp; e += 32) sum += __expf(l[e] - mx);
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, o);
+    unsigned taken = 0;  // bit t: expert lane + 32 t already chosen
+    float total = 0.f, first = 0.f;
+    for (int j = 0; j < k; ++j) {
+        float best = -1e30f;
+        int bi = 0x7fffffff;
+        for (int t = 0, e = lane; e < n_exp; e += 32, ++t)
+            if (!((taken >> t) & 1u) && l[e] > best) {
+                best = l[e];
+                bi = e;
+            }
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ob = __shfl_xor_sync(0xffffffff, best, o);
+            const int oi = __shfl_xor_sync(0xffffffff, bi, o);
+            if (ob > best || (ob == best && oi < bi)) {
+                best = ob;
+                bi = oi;
+            }
+        }
+        if ((bi & 31) == lane) taken |= 1u << (bi >> 5);
+        if (j == 0) first = best;
+        const float w = mode == 2 ? __expf(best - first) : __expf(best - mx) / sum;
+        total += w;
+        if (lane == 0) {
+            ids[b * k + j] = bi;
+            wts[b * k + j] = w;
+        }
+    }
+    if (lane == 0 && mode != 1)
+        for (int j = 0; j < k; ++j) wts[b * k + j] /= total;
+}
+
+// y[s] = W[ids[s]] x[s / x_div] for nb * k slots (grid.y = slot): every slot multiplies by its own expert's matrix,
+// found from the id in GPU memory. `eb`: bytes per expert. Gate/up read the token's input (x_div = k), down its
+// slot's own (x_div = 1).
+template <class T>
+__device__ void matvec_id(const u8* w, long long eb, const int* ids, const float* x, float* y, int rows, int cols, int x_div) {
+    const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31, s = blockIdx.y;
+    if (row >= rows) return;
+    const int nblk = cols / T::QK;
+    const u8* r = w + (size_t)ids[s] * eb + (size_t)row * nblk * T::TS;
+    const float* xv = x + (size_t)(s / x_div) * cols;
+    float sum = 0.f;
+    if (T::QK == 1) {
+        for (int i = lane; i < cols; i += 32) sum += T::get(r + (size_t)i * T::TS, 0) * xv[i];
+    } else {
+        for (int i = 0; i < nblk; ++i) {
+            const u8* blk = r + (size_t)i * T::TS;
+            const float* xb = xv + i * T::QK;
+            for (int e = lane; e < T::QK; e += 32) sum += T::get(blk, e) * xb[e];
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffff, sum, o);
+    if (lane == 0) y[(size_t)s * rows + row] = sum;
+}
+
+#define KERNEL_ID(name, T)                                                                                               \
+    extern "C" __global__ void mv_id_##name(const u8* w, long long eb, const int* ids, const float* x, float* y, int rows, \
+                                            int cols, int x_div) {                                                       \
+        matvec_id<T>(w, eb, ids, x, y, rows, cols, x_div);                                                               \
+    }
+KERNEL_ID(f32, F32)
+KERNEL_ID(f16, F16)
+KERNEL_ID(bf16, BF16)
+KERNEL_ID(q4_0, Q4_0)
+KERNEL_ID(q4_1, Q4_1)
+KERNEL_ID(q5_0, Q5_0)
+KERNEL_ID(q5_1, Q5_1)
+KERNEL_ID(q8_0, Q8_0)
+KERNEL_ID(iq4_nl, IQ4_NL)
+KERNEL_ID(q2_k, Q2_K)
+KERNEL_ID(q3_k, Q3_K)
+KERNEL_ID(q4_k, Q4_K)
+KERNEL_ID(q5_k, Q5_K)
+KERNEL_ID(q6_k, Q6_K)
+KERNEL_ID(iq4_xs, IQ4_XS)
+
+// The same on 8-bit activations with dp4a; mvq_id_glu: gate and up of the slot's expert plus the GLU in one pass.
+#define MVQ_ID(name, TS, QK)                                                                                             \
+    extern "C" __global__ void mvq_id_##name(const u8* w, long long eb, const int* ids, const signed char* xq,           \
+                                             const float* xd, float* y, int rows, int cols, int x_div) {                  \
+        const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31, s = blockIdx.y; \
+        if (row >= rows) return;                                                                                          \
+        const int nblk = cols / QK;                                                                                       \
+        const size_t xo = (size_t)(s / x_div) * cols;                                                                     \
+        const float v = dot_##name(w + (size_t)ids[s] * eb + (size_t)row * nblk * TS, xq + xo, xd + xo / 32, nblk, lane); \
+        if (lane == 0) y[(size_t)s * rows + row] = v;                                                                     \
+    }                                                                                                                     \
+    extern "C" __global__ void mvq_id_glu_##name(const u8* wg, const u8* wu, long long eb, const int* ids,                \
+                                                 const signed char* xq, const float* xd, float* y, int rows, int cols,    \
+                                                 int x_div, int gelu) {                                                   \
+        const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31, s = blockIdx.y; \
+        if (row >= rows) return;                                                                                          \
+        const int nblk = cols / QK;                                                                                       \
+        const size_t xo = (size_t)(s / x_div) * cols, wo = (size_t)ids[s] * eb + (size_t)row * nblk * TS;               \
+        const float g = dot_##name(wg + wo, xq + xo, xd + xo / 32, nblk, lane);                                           \
+        const float u = dot_##name(wu + wo, xq + xo, xd + xo / 32, nblk, lane);                                           \
+        if (lane == 0) y[(size_t)s * rows + row] = act(g, gelu) * u;                                                      \
+    }
+MVQ_ID(q8_0, 34, 32)
+MVQ_ID(q4_0, 18, 32)
+MVQ_ID(q4_k, 144, 256)
+MVQ_ID(q6_k, 210, 256)
+
+// out[b] = sum over the token's k slots of wts * y[slot]
+extern "C" __global__ void moe_combine(const float* y, const float* wts, float* out, int nb, int k, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nb * n) return;
+    const int b = i / n, d = i - b * n;
+    float a = 0.f;
+    for (int j = 0; j < k; ++j) a += wts[b * k + j] * y[((size_t)b * k + j) * n + d];
+    out[i] = a;
+}

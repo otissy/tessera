@@ -34,6 +34,37 @@ pub trait Backend: Send + Sync {
 /// A float buffer in GPU memory (device address; add byte offsets for sub-ranges).
 pub type DevF = u64;
 
+/// One mixture-of-experts feed-forward for `nb` tokens (see `Graph::moe`). Expert tensors hold all experts, one
+/// after another (`n_exp` x `n_ff` rows for gate/up, `n_exp` x `ne` for down).
+#[derive(Clone, Copy, Debug)]
+pub struct MoePass {
+    pub router: (DevMat, GgmlType),
+    pub gate: (DevMat, GgmlType),
+    pub up: (DevMat, GgmlType),
+    pub down: (DevMat, GgmlType),
+    pub n_exp: usize,
+    /// experts used per token
+    pub k: usize,
+    pub ne: usize,
+    /// rows of one expert's gate/up
+    pub n_ff: usize,
+    pub nb: usize,
+    /// 0: softmax, top k, renormalised (Mixtral, Qwen3-MoE); 1: not renormalised; 2: softmax over the k (gpt-oss)
+    pub mode: u32,
+    pub gelu: bool,
+    /// input (nb x ne, already normed) and output (nb x ne)
+    pub x: DevF,
+    pub out: DevF,
+    /// scratch: router logits (nb x n_exp), chosen ids (nb x k ints) and weights (nb x k), gate and up results
+    /// (nb x k x n_ff each), expert outputs (nb x k x ne)
+    pub logits: DevF,
+    pub ids: DevF,
+    pub wts: DevF,
+    pub g: DevF,
+    pub u: DevF,
+    pub y: DevF,
+}
+
 /// Everything between the q/k/v products and attention for `nb` tokens, as one step (see `Graph::qkv_post`).
 #[derive(Clone, Copy, Debug)]
 pub struct QkvPost {
@@ -96,6 +127,14 @@ pub trait Graph {
     #[allow(clippy::too_many_arguments)]
     fn matmul_glu(&self, _gate: (DevMat, GgmlType), _up: (DevMat, GgmlType), _rows: usize, _cols: usize, _x: DevF, _y: DevF, _nb: usize, _gelu: bool) -> Result<bool, String> {
         Ok(false)
+    }
+    /// Whether `moe` handles experts in these formats.
+    fn moe_ok(&self, _router: GgmlType, _gate: GgmlType, _up: GgmlType, _down: GgmlType) -> bool {
+        false
+    }
+    /// Router, top-k choice, the chosen experts and their weighted sum, all on the GPU.
+    fn moe(&self, _p: &MoePass) -> Result<(), String> {
+        Err("this GPU backend has no mixture-of-experts kernels".into())
     }
     /// The position the next forward pass starts at, for backends that read it from GPU memory (so a recorded
     /// pass can be replayed for the next token). The `pos0` given to rope / attention / store_kv must equal it.
