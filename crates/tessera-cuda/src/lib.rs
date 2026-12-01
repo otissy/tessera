@@ -5,7 +5,7 @@
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
-use tessera_cpu::gpu::{Backend, DevF, DevMat, Graph, MoePass, QkvPost};
+use tessera_cpu::gpu::{Backend, DevF, DevMat, GdnPass, Graph, MoePass, QkvPost};
 use tessera_gguf::GgmlType;
 
 type CuResult = i32;
@@ -368,7 +368,8 @@ impl Cuda {
                 "flash_attn_h_64", "flash_attn_h_128", "flash_attn_h_256", "flash_decode_64", "flash_decode_128", "flash_decode_256",
                 "flash_decode_h_64", "flash_decode_h_128", "flash_decode_h_256", "rms_norm_q8", "mvq3", "flash_decode2_64",
                 "flash_decode2_128", "flash_decode2_256", "flash_decode2_h_64", "flash_decode2_h_128", "flash_decode2_h_256",
-                "mvq_glu_q8_q8_0", "mvq_glu_q8_q4_0", "mvq_glu_q8_q4_k", "mvq_glu_q8_q6_k",
+                "mvq_glu_q8_q8_0", "mvq_glu_q8_q4_0", "mvq_glu_q8_q4_k", "mvq_glu_q8_q6_k", "gdn_conv", "gdn_rec_64", "gdn_rec_128",
+                "gdn_rec_256", "gdn_norm", "split_gate", "mul_sigmoid",
             ] {
                 let mut f = std::ptr::null_mut();
                 let kn = std::ffi::CString::new(k).unwrap();
@@ -1029,6 +1030,35 @@ impl Graph for Cuda {
         let a = Args::new().p(self.base(gate.0)).p(self.base(up.0)).p(sc.0).p(sc.1).p(y).i(rows as i32).i(cols as i32).i(gelu as i32);
         self.launch(f, ((rows as u32).div_ceil(WARPS), 1), 32 * WARPS, a)?;
         Ok(true)
+    }
+
+    fn gdn_ok(&self, d: usize) -> bool {
+        matches!(d, 64 | 128 | 256)
+            && ["gdn_conv", "gdn_norm", "split_gate", "mul_sigmoid"].iter().all(|k| self.op(k).is_ok())
+            && self.op(&format!("gdn_rec_{d}")).is_ok()
+    }
+
+    fn gdn(&self, p: &GdnPass) -> Result<(), String> {
+        let channels = 2 * p.nk * p.d + p.nv * p.d;
+        if p.kc < 2 || p.kc > 9 {
+            return Err(format!("conv with {} taps", p.kc));
+        }
+        let a = Args::new().p(p.x).p(p.conv_hist).p(p.conv_w).i(p.nb as i32).i(channels as i32).i(p.kc as i32);
+        self.launch(self.op("gdn_conv")?, ((channels as u32).div_ceil(256), 1), 256, a)?;
+        let a = Args::new().p(p.x).p(p.beta).p(p.alpha).p(p.dt).p(p.a).p(p.state).p(p.y).i(p.nb as i32).i(p.nk as i32).i(p.nv as i32).f(p.eps);
+        self.launch(self.op(&format!("gdn_rec_{}", p.d))?, (p.nv as u32, (p.d / 32) as u32), 128, a)?;
+        let rows = p.nb * p.nv;
+        let a = Args::new().p(p.y).p(p.z).p(p.norm).i(rows as i32).i(p.d as i32).f(p.eps);
+        self.launch(self.op("gdn_norm")?, ((rows as u32).div_ceil(4), 1), 128, a)
+    }
+
+    fn split_gate(&self, qg: DevF, q: DevF, gate: DevF, rows: usize, hd: usize) -> Result<(), String> {
+        let n = rows * hd;
+        self.launch(self.op("split_gate")?, ((n as u32).div_ceil(256), 1), 256, Args::new().p(qg).p(q).p(gate).i(rows as i32).i(hd as i32))
+    }
+
+    fn mul_sigmoid(&self, x: DevF, g: DevF, n: usize) -> Result<(), String> {
+        self.launch(self.op("mul_sigmoid")?, ((n as u32).div_ceil(256), 1), 256, Args::new().p(x).p(g).i(n as i32))
     }
 
     fn moe_ok(&self, router: GgmlType, gate: GgmlType, up: GgmlType, down: GgmlType) -> bool {

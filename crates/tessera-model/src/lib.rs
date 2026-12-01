@@ -8,7 +8,7 @@ pub mod sample;
 
 use std::path::Path;
 use std::sync::Arc;
-use tessera_cpu::gpu::{Backend, DevF, DevMat, MoePass, QkvPost};
+use tessera_cpu::gpu::{Backend, DevF, DevMat, GdnPass, MoePass, QkvPost};
 use tessera_cpu::ops::{self, QMatrix};
 use tessera_cpu::pool::SharedMut;
 use tessera_cpu::qdot::Act;
@@ -220,7 +220,16 @@ pub struct Model {
     full_gpu: Option<GpuModel>,
 }
 
+/// Small weights of a gated delta-net layer on the GPU.
+struct GpuGdn {
+    conv_w: DevF,
+    dt: DevF,
+    a: DevF,
+    norm: DevF,
+}
+
 struct GpuLayer {
+    gdn: Option<GpuGdn>,
     attn_norm: DevF,
     ffn_norm: DevF,
     q_norm: Option<DevF>,
@@ -522,10 +531,6 @@ impl Model {
 
     /// Upload weights to the GPU while they fit (leaving room for the GPU's own needs).
     fn place(&mut self, g: Arc<dyn Backend>) -> Result<()> {
-        if self.layers.iter().any(|l| l.gdn.is_some() || l.gate_q) {
-            eprintln!("tessera: gated delta-net models run on the CPU for now");
-            return Ok(());
-        }
         const RESERVE: u64 = 400 << 20;
         let mut free = g.free_memory().saturating_sub(RESERVE);
         let fits = |t: &TRef, free: u64| g.supports(t.ty) && (t.len as u64) <= free;
@@ -542,7 +547,10 @@ impl Model {
             if self.gpu_layers >= max_layers {
                 break;
             }
-            let mut ts: Vec<&mut TRef> = vec![&mut layer.wq, &mut layer.wk, &mut layer.wv, &mut layer.wo];
+            let mut ts: Vec<&mut TRef> = match &mut layer.gdn {
+                Some(gd) => vec![&mut gd.qkv, &mut gd.z, &mut gd.beta, &mut gd.alpha, &mut gd.out],
+                None => vec![&mut layer.wq, &mut layer.wk, &mut layer.wv, &mut layer.wo],
+            };
             match &mut layer.ffn {
                 Ffn::Dense { gate, up, down } => ts.extend([gate, up, down]),
                 Ffn::Moe { router, gate, up, down } => ts.extend([router, gate, up, down]),
@@ -565,12 +573,14 @@ impl Model {
         // the backend runs whole layers: the uploaded (dense) layers run fully on the GPU, the rest on the CPU, with
         // one hop of the activations in between (Strata-style split)
         let plain = self.attn_softcap.is_none() && self.final_softcap.is_none() && self.residual_scale == 1.0 && self.logit_scale == 1.0 && !self.qk_norm_full;
+        let gdn_d = self.hp.ssm.map_or(0, |ss| ss.d_state);
+        let mixer_ok = |l: &Layer| (l.gdn.is_none() && !l.gate_q) || g.graph().is_some_and(|gr| gr.gdn_ok(if l.gdn.is_some() { gdn_d } else { 64 }));
         let ffn_ok = |f: &Ffn| match f {
             Ffn::Dense { .. } => true,
             Ffn::Moe { router, gate, up, down } => g.graph().is_some_and(|gr| gr.moe_ok(router.ty, gate.ty, up.ty, down.ty)),
         };
         let graph_n = if plain {
-            self.layers[..self.gpu_layers].iter().take_while(|l| ffn_ok(&l.ffn) && l.attn_norm.is_some() && l.ffn_norm.is_some() && l.bo.is_none()).count()
+            self.layers[..self.gpu_layers].iter().take_while(|l| ffn_ok(&l.ffn) && mixer_ok(l) && l.attn_norm.is_some() && l.ffn_norm.is_some() && l.bo.is_none()).count()
         } else {
             0
         };
@@ -594,6 +604,10 @@ impl Model {
                         bq: opt(&l.bq)?,
                         bk: opt(&l.bk)?,
                         bv: opt(&l.bv)?,
+                        gdn: match &l.gdn {
+                            Some(gd) => Some(GpuGdn { conv_w: put(&gd.conv)?, dt: put(&gd.dt_bias)?, a: put(&gd.a)?, norm: put(&gd.norm)? }),
+                            None => None,
+                        },
                     });
                 }
                 self.full_gpu = Some(GpuModel { layers, output_norm: put(&self.output_norm)?, rope_freqs: opt(&self.rope_freqs)? });
@@ -745,6 +759,23 @@ struct GpuSession {
     logits: DevF,
     /// mixture-of-experts scratch (see `MoePass`), when the GPU layers have experts
     moe: Option<MoeBufs>,
+    /// gated delta-net: per GPU layer (conv history, state) and the scratch; gated-query scratch
+    gdn: Vec<Option<(DevF, DevF)>>,
+    gdn_bufs: Option<GdnBufs>,
+}
+
+struct GdnBufs {
+    x: DevF,
+    z: DevF,
+    beta: DevF,
+    alpha: DevF,
+    y: DevF,
+    /// gated query: [query | gate] per head, and the gate
+    qg: DevF,
+    gate: DevF,
+    /// sizes of a conv history and of a state, in floats (to clear them)
+    hist_len: usize,
+    state_len: usize,
 }
 
 struct MoeBufs {
@@ -815,6 +846,37 @@ impl<'m> Session<'m> {
             kc.push(gr.alloc(cache)?);
             vc.push(gr.alloc(cache)?);
         }
+        // gated delta-net layers: conv history and state per GPU layer (cleared), scratch for one pass
+        let gpu_layers = &m.layers[..n_gpu];
+        let (gdn_state, gdn_bufs) = match hp.ssm {
+            Some(ss) if gpu_layers.iter().any(|l| l.gdn.is_some() || l.gate_q) => {
+                let (hist_len, state_len) = ((ss.d_conv - 1) * ss.conv_dim(), ss.dt_rank * ss.d_state * ss.d_state);
+                let mut st = Vec::new();
+                for l in gpu_layers {
+                    st.push(if l.gdn.is_some() {
+                        let (hb, sb) = (gr.alloc(hist_len)?, gr.alloc(state_len)?);
+                        gr.write(hb, &vec![0.0; hist_len])?;
+                        gr.write(sb, &vec![0.0; state_len])?;
+                        Some((hb, sb))
+                    } else {
+                        None
+                    });
+                }
+                let b = GdnBufs {
+                    x: gr.alloc(cap * ss.conv_dim())?,
+                    z: gr.alloc(cap * ss.d_inner)?,
+                    beta: gr.alloc(cap * ss.dt_rank)?,
+                    alpha: gr.alloc(cap * ss.dt_rank)?,
+                    y: gr.alloc(cap * ss.d_inner)?,
+                    qg: gr.alloc(cap * 2 * q_dim)?,
+                    gate: gr.alloc(cap * q_dim)?,
+                    hist_len,
+                    state_len,
+                };
+                (st, Some(b))
+            }
+            _ => (Vec::new(), None),
+        };
         static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Ok(GpuSession {
             id: IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -833,6 +895,8 @@ impl<'m> Session<'m> {
             scratch: gr.alloc(cap * hp.n_head * n_ctx)?,
             logits: gr.alloc(hp.n_vocab)?,
             moe,
+            gdn: gdn_state,
+            gdn_bufs,
         })
     }
 
@@ -851,6 +915,16 @@ impl<'m> Session<'m> {
         for r in self.rec.iter_mut().flatten() {
             r.conv.fill(0.0);
             r.s.fill(0.0);
+        }
+        if let (Some(s), Some(gr)) = (&self.gpu, self.m.gpu.as_ref().and_then(|g| g.graph())) {
+            if let Some(b) = &s.gdn_bufs {
+                let (zh, zs) = (vec![0.0; b.hist_len], vec![0.0; b.state_len]);
+                for &(hb, sb) in s.gdn.iter().flatten() {
+                    // best effort: a failed clear shows up as wrong text, not a crash
+                    let _ = gr.write(hb, &zh);
+                    let _ = gr.write(sb, &zs);
+                }
+            }
         }
     }
 
@@ -953,7 +1027,46 @@ impl<'m> Session<'m> {
                 gr.rms_norm(s.x, gl.attn_norm, s.xn, ne, nb, eps)?;
             }
             let d3 = |t: &TRef| (t.dev.expect("on the GPU"), t.ty, t.rows);
-            if !gr.matmul3([d3(&layer.wq), d3(&layer.wk), d3(&layer.wv)], ne, s.xn, [s.q, s.k, s.v], nb)? {
+            if let (Some(gd), Some(ggl)) = (&layer.gdn, &gl.gdn) {
+                // gated delta-net layer: products, then conv + delta rule + gated norm, then the output product
+                let (b, (hb, sb)) = (s.gdn_bufs.as_ref().ok_or("no delta-net buffers")?, s.gdn[l].ok_or("no delta-net state")?);
+                let ss = hp.ssm.ok_or("no delta-net sizes")?;
+                if !gr.matmul3([d3(&gd.qkv), d3(&gd.z), d3(&gd.beta)], ne, s.xn, [b.x, b.z, b.beta], nb)? {
+                    mm(gd.qkv, s.xn, b.x)?;
+                    mm(gd.z, s.xn, b.z)?;
+                    mm(gd.beta, s.xn, b.beta)?;
+                }
+                mm(gd.alpha, s.xn, b.alpha)?;
+                gr.gdn(&GdnPass {
+                    x: b.x,
+                    z: b.z,
+                    beta: b.beta,
+                    alpha: b.alpha,
+                    conv_w: ggl.conv_w,
+                    conv_hist: hb,
+                    dt: ggl.dt,
+                    a: ggl.a,
+                    norm: ggl.norm,
+                    state: sb,
+                    y: b.y,
+                    nb,
+                    d: ss.d_state,
+                    nk: ss.n_group,
+                    nv: ss.dt_rank,
+                    kc: ss.d_conv,
+                    eps,
+                })?;
+                mm(gd.out, b.y, s.o)?;
+            } else {
+            if layer.gate_q {
+                let b = s.gdn_bufs.as_ref().ok_or("no gated-query buffers")?;
+                if !gr.matmul3([d3(&layer.wq), d3(&layer.wk), d3(&layer.wv)], ne, s.xn, [b.qg, s.k, s.v], nb)? {
+                    mm(layer.wq, s.xn, b.qg)?;
+                    mm(layer.wk, s.xn, s.k)?;
+                    mm(layer.wv, s.xn, s.v)?;
+                }
+                gr.split_gate(b.qg, s.q, b.gate, nb * hp.n_head, hd)?;
+            } else if !gr.matmul3([d3(&layer.wq), d3(&layer.wk), d3(&layer.wv)], ne, s.xn, [s.q, s.k, s.v], nb)? {
                 mm(layer.wq, s.xn, s.q)?;
                 mm(layer.wk, s.xn, s.k)?;
                 mm(layer.wv, s.xn, s.v)?;
@@ -1008,7 +1121,11 @@ impl<'m> Session<'m> {
             }
             let window = if layer.swa { hp.window.unwrap_or(0) } else { 0 };
             gr.attention(s.q, s.kc[l], s.vc[l], s.att, s.scratch, nb, hp.n_head, group, hd, kv_dim, pos0, window, m.attn_scale, self.n_ctx)?;
+            if layer.gate_q {
+                gr.mul_sigmoid(s.att, s.gdn_bufs.as_ref().ok_or("no gated-query buffers")?.gate, nb * q_dim)?;
+            }
             mm(layer.wo, s.att, s.o)?;
+            }
             if let Some(w) = gl.attn_post {
                 gr.rms_norm(s.o, w, s.o, ne, nb, eps)?;
             }

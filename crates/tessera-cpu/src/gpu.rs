@@ -65,6 +65,34 @@ pub struct MoePass {
     pub y: DevF,
 }
 
+/// One gated delta-net layer after its products (see `Graph::gdn`).
+#[derive(Clone, Copy, Debug)]
+pub struct GdnPass {
+    /// conv input per token [q (nk*d) | k (nk*d) | v (nv*d)]; overwritten with the conv output
+    pub x: DevF,
+    /// output gate per token (nv*d)
+    pub z: DevF,
+    pub beta: DevF,
+    pub alpha: DevF,
+    /// conv taps [channel][tap], conv history [channel][kc-1]
+    pub conv_w: DevF,
+    pub conv_hist: DevF,
+    pub dt: DevF,
+    pub a: DevF,
+    /// RMS norm weights of one value head
+    pub norm: DevF,
+    /// per value head d x d
+    pub state: DevF,
+    /// output per token (nv*d)
+    pub y: DevF,
+    pub nb: usize,
+    pub d: usize,
+    pub nk: usize,
+    pub nv: usize,
+    pub kc: usize,
+    pub eps: f32,
+}
+
 /// Everything between the q/k/v products and attention for `nb` tokens, as one step (see `Graph::qkv_post`).
 #[derive(Clone, Copy, Debug)]
 pub struct QkvPost {
@@ -137,6 +165,22 @@ pub trait Graph {
     #[allow(clippy::too_many_arguments)]
     fn matmul_glu(&self, _gate: (DevMat, GgmlType), _up: (DevMat, GgmlType), _rows: usize, _cols: usize, _x: DevF, _y: DevF, _nb: usize, _gelu: bool) -> Result<bool, String> {
         Ok(false)
+    }
+    /// Whether this backend runs gated delta-net layers (and gated queries) with head size `d`.
+    fn gdn_ok(&self, _d: usize) -> bool {
+        false
+    }
+    /// Conv, delta rule and gated norm of one gated delta-net layer for `nb` tokens in order.
+    fn gdn(&self, _p: &GdnPass) -> Result<(), String> {
+        Err("this GPU backend has no gated delta-net kernels".into())
+    }
+    /// Gated query: per head [query | gate] (rows x 2*hd) into q and gate (rows x hd each).
+    fn split_gate(&self, _qg: DevF, _q: DevF, _gate: DevF, _rows: usize, _hd: usize) -> Result<(), String> {
+        Err("no split_gate".into())
+    }
+    /// x *= sigmoid(g)
+    fn mul_sigmoid(&self, _x: DevF, _g: DevF, _n: usize) -> Result<(), String> {
+        Err("no mul_sigmoid".into())
     }
     /// Whether `moe` handles experts in these formats.
     fn moe_ok(&self, _router: GgmlType, _gate: GgmlType, _up: GgmlType, _down: GgmlType) -> bool {

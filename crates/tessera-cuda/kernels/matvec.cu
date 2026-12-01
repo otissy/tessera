@@ -1338,3 +1338,132 @@ MVQ_GLU_Q8(q8_0, 34, 32)
 MVQ_GLU_Q8(q4_0, 18, 32)
 MVQ_GLU_Q8(q4_k, 144, 256)
 MVQ_GLU_Q8(q6_k, 210, 256)
+
+// ---- gated delta-net layers (Qwen 3.5) ----
+
+// Causal depthwise conv + SiLU over nb tokens in order, one thread per channel: x[b][c] becomes
+// silu(sum of the last kc inputs times the taps); the conv history (kc-1 per channel, oldest first) is updated.
+extern "C" __global__ void gdn_conv(float* x, float* hist, const float* w, int nb, int channels, int kc) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    float h[8];
+    const int nh = kc - 1;
+    for (int t = 0; t < nh; ++t) h[t] = hist[c * nh + t];
+    for (int b = 0; b < nb; ++b) {
+        const float xi = x[(size_t)b * channels + c];
+        float acc = xi * w[c * kc + nh];
+        for (int t = 0; t < nh; ++t) acc += h[t] * w[c * kc + t];
+        for (int t = 0; t + 1 < nh; ++t) h[t] = h[t + 1];
+        if (nh > 0) h[nh - 1] = xi;
+        x[(size_t)b * channels + c] = acc / (1.f + __expf(-acc));
+    }
+    for (int t = 0; t < nh; ++t) hist[c * nh + t] = h[t];
+}
+
+// The delta rule for nb tokens in order. One block (4 warps) per (value head, 32 state rows); each warp keeps 8 rows
+// of the state in registers for the whole pass (lane = columns lane + 32 c). Per token: q and k of the head's key
+// head (h % nk) L2-normalised, state *= exp(softplus(alpha + dt) * a), delta = (v - S k) * sigmoid(beta),
+// S += delta k, y = S q / sqrt(d). x holds the conv output [q (nk*d) | k (nk*d) | v (nv*d)] per token.
+// State row j of head h: s[(h * d + j) * d + i]. D = d (multiple of 32, at most 256).
+template <int D>
+__device__ __forceinline__ void gdn_rec_body(const float* x, const float* beta, const float* alpha, const float* dt, const float* a,
+                                             float* s, float* y, int nb, int nk, int nv, float eps) {
+    constexpr int C = D / 32;
+    const int h = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int j0 = blockIdx.y * 32 + warp * 8;
+    const int kh = h % nk, key_dim = nk * D, xs = 2 * key_dim + nv * D;
+    float m[8][C];
+#pragma unroll
+    for (int r = 0; r < 8; ++r)
+#pragma unroll
+        for (int c = 0; c < C; ++c) m[r][c] = s[((size_t)h * D + j0 + r) * D + lane + 32 * c];
+    const float scale = rsqrtf((float)D);
+    for (int b = 0; b < nb; ++b) {
+        const float* xb = x + (size_t)b * xs;
+        float q[C], k[C], sq = 0.f, sk2 = 0.f;
+#pragma unroll
+        for (int c = 0; c < C; ++c) {
+            q[c] = xb[kh * D + lane + 32 * c];
+            k[c] = xb[key_dim + kh * D + lane + 32 * c];
+            sq += q[c] * q[c];
+            sk2 += k[c] * k[c];
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            sq += __shfl_xor_sync(0xffffffff, sq, o);
+            sk2 += __shfl_xor_sync(0xffffffff, sk2, o);
+        }
+        const float iq = rsqrtf(sq + eps), ik = rsqrtf(sk2 + eps);
+#pragma unroll
+        for (int c = 0; c < C; ++c) {
+            q[c] *= iq;
+            k[c] *= ik;
+        }
+        const float bt = 1.f / (1.f + __expf(-beta[b * nv + h]));
+        const float xa = alpha[b * nv + h] + dt[h];
+        const float sp = xa > 20.f ? xa : log1pf(__expf(xa));
+        const float decay = __expf(sp * a[h]);
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            float dot = 0.f;
+#pragma unroll
+            for (int c = 0; c < C; ++c) {
+                m[r][c] *= decay;
+                dot += m[r][c] * k[c];
+            }
+            for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, o);
+            const float delta = (xb[2 * key_dim + h * D + j0 + r] - dot) * bt;
+            float out = 0.f;
+#pragma unroll
+            for (int c = 0; c < C; ++c) {
+                m[r][c] += delta * k[c];
+                out += m[r][c] * q[c];
+            }
+            for (int o = 16; o > 0; o >>= 1) out += __shfl_xor_sync(0xffffffff, out, o);
+            if (lane == 0) y[(size_t)b * nv * D + h * D + j0 + r] = out * scale;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r)
+#pragma unroll
+        for (int c = 0; c < C; ++c) s[((size_t)h * D + j0 + r) * D + lane + 32 * c] = m[r][c];
+}
+#define GDN_REC(D)                                                                                                     \
+    extern "C" __global__ void __launch_bounds__(128) gdn_rec_##D(const float* x, const float* beta, const float* alpha, \
+                                                                   const float* dt, const float* a, float* s, float* y,  \
+                                                                   int nb, int nk, int nv, float eps) {                  \
+        gdn_rec_body<D>(x, beta, alpha, dt, a, s, y, nb, nk, nv, eps);                                                   \
+    }
+GDN_REC(64)
+GDN_REC(128)
+GDN_REC(256)
+
+// Gated RMS norm per value head, in place: y = rms_norm(y) * w * silu(z); one warp per (token, head) row of d.
+extern "C" __global__ void gdn_norm(float* y, const float* z, const float* w, int rows, int d, float eps) {
+    const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    float* yr = y + (size_t)row * d;
+    const float* zr = z + (size_t)row * d;
+    float ss = 0.f;
+    for (int i = lane; i < d; i += 32) ss += yr[i] * yr[i];
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffff, ss, o);
+    const float sc = rsqrtf(ss / d + eps);
+    for (int i = lane; i < d; i += 32) {
+        const float zz = zr[i];
+        yr[i] = yr[i] * sc * w[i] * (zz / (1.f + __expf(-zz)));
+    }
+}
+
+// Gated query (Qwen 3.5): the Q product holds per head [query hd | gate hd]; split into q and gate.
+extern "C" __global__ void split_gate(const float* qg, float* q, float* gate, int rows, int hd) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * hd) return;
+    const int r = i / hd, d = i - r * hd;
+    q[i] = qg[(size_t)r * 2 * hd + d];
+    gate[i] = qg[(size_t)r * 2 * hd + hd + d];
+}
+
+// x *= sigmoid(g)
+extern "C" __global__ void mul_sigmoid(float* x, const float* g, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] /= 1.f + __expf(-g[i]);
+}
