@@ -25,6 +25,10 @@ pub trait Backend: Send + Sync {
     fn graph(&self) -> Option<&dyn Graph> {
         None
     }
+    /// GPU time per kernel since the last call (TESSERA_CUDA_PROFILE=1), as a table; empty when not profiling.
+    fn report(&self) -> String {
+        String::new()
+    }
 }
 
 /// A float buffer in GPU memory (device address; add byte offsets for sub-ranges).

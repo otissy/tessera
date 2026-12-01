@@ -112,6 +112,11 @@ fn bench(args: &[String]) -> Result<(), String> {
     let t = Instant::now();
     sess.forward_batch(&prompt)?;
     let pp_s = t.elapsed().as_secs_f64();
+    let gr = sess.gpu_report();
+    if !gr.is_empty() {
+        eprint!("prompt:
+{gr}");
+    }
     if let Some(tu) = &tuned {
         if tessera_cpu::pool::global().threads() != tu.threads_tg {
             tessera_cpu::pool::resize(tu.threads_tg);
@@ -124,6 +129,10 @@ fn bench(args: &[String]) -> Result<(), String> {
         next = tessera_model::sample::argmax(l);
     }
     let tg_s = t.elapsed().as_secs_f64();
+    let gr = sess.gpu_report();
+    if !gr.is_empty() {
+        eprint!("generation:\n{gr}");
+    }
     eprint!("{}", tessera_model::profile::report());
     println!(
         "{} | {:.2} GB | {} threads, {} kernels | pp{pp} {:.1} tok/s | tg{tg} {:.1} tok/s",

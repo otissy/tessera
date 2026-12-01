@@ -661,6 +661,11 @@ impl<'m> Session<'m> {
         })
     }
 
+    /// GPU time per kernel since the last call (TESSERA_CUDA_PROFILE=1); empty otherwise.
+    pub fn gpu_report(&self) -> String {
+        self.m.gpu.as_ref().map(|g| g.report()).unwrap_or_default()
+    }
+
     /// Whether this session runs the whole forward pass on the GPU.
     pub fn on_gpu(&self) -> bool {
         self.gpu.is_some()

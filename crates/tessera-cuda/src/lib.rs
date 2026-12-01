@@ -59,6 +59,10 @@ api! {
     cuGraphLaunch: fn(*mut c_void, *mut c_void);
     cuGraphDestroy: fn(*mut c_void);
     cuGraphExecDestroy: fn(*mut c_void);
+    cuEventCreate: fn(*mut *mut c_void, u32);
+    cuEventRecord: fn(*mut c_void, *mut c_void);
+    cuEventSynchronize: fn(*mut c_void);
+    cuEventElapsedTime: fn(*mut f32, *mut c_void, *mut c_void);
 }
 
 // ---- the shared library ----
@@ -117,6 +121,13 @@ struct Scratch {
     y_cap: usize,
 }
 
+/// TESSERA_CUDA_PROFILE=1: every kernel is timed with a pair of events (graphs off).
+struct Prof {
+    ev: [*mut c_void; 2],
+    /// (label, milliseconds, launches)
+    table: Vec<(String, f64, u64)>,
+}
+
 /// The recorded forward pass (CUDA Graph) replayed every token.
 struct Replay {
     exec: *mut c_void,
@@ -158,6 +169,9 @@ pub struct Cuda {
     total: usize,
     bufs: Mutex<Vec<(CuDevPtr, usize)>>,
     scratch: Mutex<Scratch>,
+    /// kernel names for the profiler
+    names: Vec<(CuFunction, String)>,
+    prof: Option<Mutex<Prof>>,
 }
 
 // The context is made current on every call; the driver API is thread-safe.
@@ -278,6 +292,42 @@ impl Cuda {
             }
             let mut pos_dev = 0;
             check(&api, (api.cuMemAlloc_v2)(&mut pos_dev, 256), "cuMemAlloc")?;
+            let mut names: Vec<(CuFunction, String)> = Vec::new();
+            for (ty, f) in funcs.iter().chain(&fast).chain(&dp4a).chain(&deq) {
+                names.push((*f, format!("{ty}")));
+            }
+            for (ty, k) in KERNELS {
+                if let Some(e) = names.iter_mut().find(|(f, _)| funcs.iter().any(|(t, g)| t == ty && g == f)) {
+                    e.1 = k.to_string();
+                }
+            }
+            let kind = |list: &Vec<(GgmlType, CuFunction)>, pre: &str, names: &mut Vec<(CuFunction, String)>| {
+                for (ty, f) in list {
+                    if let Some(e) = names.iter_mut().find(|(g, _)| g == f) {
+                        e.1 = format!("{pre}{ty}");
+                    }
+                }
+            };
+            kind(&fast, "fast ", &mut names);
+            kind(&dp4a, "dp4a ", &mut names);
+            kind(&deq, "unpack ", &mut names);
+            for (f, n) in [(quantize, "quantize_q8"), (to_f16, "to_f16"), (gemm, "gemm_f16 (tensor cores)")] {
+                if let Some(f) = f {
+                    names.push((f, n.to_string()));
+                }
+            }
+            for (k, f) in &ops {
+                names.push((*f, k.to_string()));
+            }
+            let prof = if std::env::var_os("TESSERA_CUDA_PROFILE").is_some() {
+                let mut ev = [std::ptr::null_mut(); 2];
+                for e in ev.iter_mut() {
+                    check(&api, (api.cuEventCreate)(e, 0), "cuEventCreate")?;
+                }
+                Some(Mutex::new(Prof { ev, table: Vec::new() }))
+            } else {
+                None
+            };
             // the 8-bit activation scratch, big enough for any model up front (growing it means a sync, which a
             // recording can't contain)
             const Q8_CAP: usize = 1 << 17;
@@ -289,7 +339,7 @@ impl Cuda {
                 ctx,
                 stream,
                 replay: Mutex::new(Replay { exec: std::ptr::null_mut(), key: None, moved: 0 }),
-                graphs: std::env::var_os("TESSERA_CUDA_NO_GRAPHS").is_none(),
+                graphs: std::env::var_os("TESSERA_CUDA_NO_GRAPHS").is_none() && prof.is_none(),
                 pos_dev,
                 pos_now: AtomicI64::new(-1),
                 replayable: AtomicBool::new(false),
@@ -308,6 +358,8 @@ impl Cuda {
                 total,
                 bufs: Mutex::new(Vec::new()),
                 scratch: Mutex::new(Scratch { x: 0, x_cap: 0, y: 0, y_cap: 0 }),
+                names,
+                prof,
             })
         }
     }
@@ -367,10 +419,32 @@ impl Cuda {
 
     fn launch(&self, f: CuFunction, grid: (u32, u32), block: u32, mut a: Args) -> Result<(), String> {
         let mut ptrs: Vec<*mut c_void> = a.slots.iter_mut().map(|s| s.as_mut_ptr() as *mut c_void).collect();
+        let mut prof = self.prof.as_ref().map(|p| p.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(p) = &prof {
+            self.check(unsafe { (self.api.cuEventRecord)(p.ev[0], self.stream) }, "cuEventRecord")?;
+        }
         self.check(
             unsafe { (self.api.cuLaunchKernel)(f, grid.0.max(1), grid.1.max(1), 1, block, 1, 1, 0, self.stream, ptrs.as_mut_ptr(), std::ptr::null_mut()) },
             "launching a kernel",
-        )
+        )?;
+        if let Some(p) = &mut prof {
+            let mut ms = 0f32;
+            unsafe {
+                self.check((self.api.cuEventRecord)(p.ev[1], self.stream), "cuEventRecord")?;
+                self.check((self.api.cuEventSynchronize)(p.ev[1]), "cuEventSynchronize")?;
+                self.check((self.api.cuEventElapsedTime)(&mut ms, p.ev[0], p.ev[1]), "cuEventElapsedTime")?;
+            }
+            let name = self.names.iter().find(|(g, _)| *g == f).map_or("?", |(_, n)| n.as_str());
+            let label = format!("{name} [{}x{}]", grid.0.max(1), grid.1.max(1));
+            match p.table.iter_mut().find(|e| e.0 == label) {
+                Some(e) => {
+                    e.1 += ms as f64;
+                    e.2 += 1;
+                }
+                None => p.table.push((label, ms as f64, 1)),
+            }
+        }
+        Ok(())
     }
 
     /// y = W x for nb activations already on the GPU (queued, no wait)
@@ -626,6 +700,22 @@ impl Backend for Cuda {
 
     fn supports(&self, ty: GgmlType) -> bool {
         self.funcs.iter().any(|(t, _)| *t == ty)
+    }
+
+    fn report(&self) -> String {
+        let Some(p) = &self.prof else { return String::new() };
+        let mut t = std::mem::take(&mut p.lock().unwrap_or_else(|e| e.into_inner()).table);
+        if t.is_empty() {
+            return String::new();
+        }
+        t.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let total: f64 = t.iter().map(|e| e.1).sum();
+        let launches: u64 = t.iter().map(|e| e.2).sum();
+        let mut out = format!("GPU kernels: {total:.2} ms in {launches} launches\n");
+        for (label, ms, n) in t.iter().take(40) {
+            out += &format!("  {:5.1}%  {:9.3} ms  {:6} x {:8.1} us  {label}\n", 100.0 * ms / total, ms, n, 1000.0 * ms / *n as f64);
+        }
+        out
     }
 
     fn upload(&self, bytes: &[u8]) -> Result<usize, String> {
