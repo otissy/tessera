@@ -1471,20 +1471,7 @@ impl<'m> Session<'m> {
                     clock.lap("matmul ffn");
                 }
                 Ffn::Moe { router, gate, up, down, shared } => {
-                    self.moe(*router, *gate, *up, *down, &acts, &mut o)?;
-                    if let Some(sh) = shared {
-                        // shared expert, weighted by sigmoid(gate_inp . x) per token
-                        let refs: Vec<&Act> = acts.iter().collect();
-                        let mut ys = vec![0f32; nb * ne];
-                        self.ffn(sh.gate, sh.up, sh.down, &refs, &mut ys)?;
-                        for (b, (or, yr)) in o.chunks_exact_mut(ne).zip(ys.chunks_exact(ne)).enumerate() {
-                            let gx: f32 = acts[b].f.iter().zip(&sh.gate_inp).map(|(a, w)| a * w).sum();
-                            let gs = 1.0 / (1.0 + (-gx).exp());
-                            for (ov, yv) in or.iter_mut().zip(yr) {
-                                *ov += gs * yv;
-                            }
-                        }
-                    }
+                    self.moe(*router, *gate, *up, *down, shared.as_deref(), &acts, &mut o)?;
                     clock.lap("moe ffn");
                 }
             }
@@ -1647,17 +1634,22 @@ impl<'m> Session<'m> {
 
     /// Mixture of experts: each token picks its top experts; tokens are grouped per expert so each expert's
     /// weights are read once per batch.
-    fn moe(&self, router: TRef, gate: TRef, up: TRef, down: TRef, acts: &[Act], out: &mut [f32]) -> Result<()> {
+    fn moe(&self, router: TRef, gate: TRef, up: TRef, down: TRef, shared: Option<&Shared>, acts: &[Act], out: &mut [f32]) -> Result<()> {
         let hp = &self.m.hp;
         let (nb, ne, n_exp, k) = (acts.len(), hp.n_embd, hp.n_expert, hp.n_expert_used);
         let mut logits = vec![0f32; nb * n_exp];
         self.m.mm(router, &acts.iter().collect::<Vec<_>>(), &mut logits)?;
         // per expert: (token, weight)
         let mut routed: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_exp];
+        let mut idx: Vec<usize> = Vec::with_capacity(n_exp);
         for (b, l) in logits.chunks_exact_mut(n_exp).enumerate() {
             ops::softmax(l);
-            let mut idx: Vec<usize> = (0..n_exp).collect();
-            idx.sort_by(|&a, &c| l[c].total_cmp(&l[a]));
+            idx.clear();
+            idx.extend(0..n_exp);
+            // the k largest, in no particular order (no full sort of all experts)
+            if k < n_exp {
+                idx.select_nth_unstable_by(k - 1, |&a, &c| l[c].total_cmp(&l[a]));
+            }
             let top = &idx[..k];
             // weights renormalised over the chosen experts (Mixtral, Qwen3-MoE)
             let sum: f32 = top.iter().map(|&e| l[e]).sum();
@@ -1665,22 +1657,160 @@ impl<'m> Session<'m> {
                 routed[e].push((b, l[e] / sum));
             }
         }
+        let mut jobs: Vec<ExpertJob> = routed
+            .into_iter()
+            .enumerate()
+            .filter(|(_, t)| !t.is_empty())
+            .map(|(e, toks)| ExpertJob { gate: gate.expert(e, n_exp), up: up.expert(e, n_exp), down: down.expert(e, n_exp), toks })
+            .collect();
+        if let Some(sh) = shared {
+            // the shared expert, weighted by sigmoid(gate_inp . x) per token
+            let toks = (0..nb)
+                .map(|b| {
+                    let gx: f32 = acts[b].f.iter().zip(&sh.gate_inp).map(|(a, w)| a * w).sum();
+                    (b, 1.0 / (1.0 + (-gx).exp()))
+                })
+                .collect();
+            jobs.push(ExpertJob { gate: sh.gate, up: sh.up, down: sh.down, toks });
+        }
         out.fill(0.0);
-        for (e, toks) in routed.iter().enumerate() {
-            if toks.is_empty() {
-                continue;
-            }
-            let xs: Vec<&Act> = toks.iter().map(|&(b, _)| &acts[b]).collect();
-            let mut y = vec![0f32; toks.len() * ne];
-            self.ffn(gate.expert(e, n_exp), up.expert(e, n_exp), down.expert(e, n_exp), &xs, &mut y)?;
-            for (&(b, w), yr) in toks.iter().zip(y.chunks_exact(ne)) {
+        // experts in GPU memory (hybrid placement) go one at a time through the GPU; the rest together on the CPU
+        let (on_gpu, on_cpu): (Vec<ExpertJob>, Vec<ExpertJob>) =
+            jobs.into_iter().partition(|j| self.m.gpu.is_some() && [j.gate, j.up, j.down].iter().any(|t| t.dev.is_some()));
+        for j in &on_gpu {
+            let xs: Vec<&Act> = j.toks.iter().map(|&(b, _)| &acts[b]).collect();
+            let mut y = vec![0f32; j.toks.len() * ne];
+            self.ffn(j.gate, j.up, j.down, &xs, &mut y)?;
+            for (&(b, w), yr) in j.toks.iter().zip(y.chunks_exact(ne)) {
                 for (o, v) in out[b * ne..(b + 1) * ne].iter_mut().zip(yr) {
                     *o += w * v;
                 }
             }
         }
+        self.experts_cpu(&on_cpu, acts, out);
         Ok(())
     }
+
+    /// Every expert of the batch on the CPU in four pool jobs (gate and up of all experts, the GLU, down of all
+    /// experts, the weighted sum) instead of four per expert: decoding a token of a MoE model meets ~9 small experts
+    /// per layer, and the hand-offs between threads cost more than the products. out[b] += w * expert(x_b).
+    fn experts_cpu(&self, jobs: &[ExpertJob], acts: &[Act], out: &mut [f32]) {
+        if jobs.is_empty() {
+            return;
+        }
+        let m = self.m;
+        let (ne, gelu) = (m.hp.n_embd, m.gelu);
+        let pool = tessera_cpu::pool::global();
+        let per_pass = tessera_cpu::tune::acts_per_pass();
+        let mats: Vec<[QMatrix; 3]> = jobs.iter().map(|j| [m.qm(j.gate), m.qm(j.up), m.qm(j.down)]).collect();
+        let xs: Vec<Vec<&Act>> = jobs.iter().map(|j| j.toks.iter().map(|&(b, _)| &acts[b]).collect()).collect();
+        // where each job's gate/up results start ([token][row]), and where its hidden activations start
+        let (mut goff, mut hoff) = (Vec::with_capacity(jobs.len()), Vec::with_capacity(jobs.len()));
+        let (mut gn, mut hn) = (0, 0);
+        for j in jobs {
+            goff.push(gn);
+            hoff.push(hn);
+            gn += j.toks.len() * j.gate.rows;
+            hn += j.toks.len();
+        }
+        // tasks of CH rows over every job
+        const CH: usize = 16;
+        let tasks = |rows: &dyn Fn(usize) -> usize| -> Vec<(usize, usize)> {
+            (0..jobs.len()).flat_map(|j| (0..rows(j).div_ceil(CH)).map(move |c| (j, c * CH))).collect()
+        };
+        let mut g = vec![0f32; gn];
+        let mut u = vec![0f32; gn];
+        {
+            let t1 = tasks(&|j| jobs[j].gate.rows);
+            let (gs, us) = (SharedMut::new(&mut g), SharedMut::new(&mut u));
+            pool.run(t1.len(), &|t| {
+                let (j, r0) = t1[t];
+                let ff = jobs[j].gate.rows;
+                let mut tmp = [0f32; tessera_cpu::qdot::MAX_N];
+                for r in r0..(r0 + CH).min(ff) {
+                    for (c, grp) in xs[j].chunks(per_pass).enumerate() {
+                        for (mat, dst) in [(&mats[j][0], &gs), (&mats[j][1], &us)] {
+                            mat.row_dots(r, grp, &mut tmp[..grp.len()]);
+                            for (kk, v) in tmp[..grp.len()].iter().enumerate() {
+                                // SAFETY: task t writes only rows r0..r0+CH of job j
+                                let cell = unsafe { dst.slice(goff[j] + (c * per_pass + kk) * ff + r, 1) };
+                                cell[0] = *v;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        // GLU and the 8-bit copy for down, one task per (job, token)
+        let mut hs: Vec<Act> = (0..hn).map(|_| Act::new(&[])).collect();
+        {
+            let pairs: Vec<(usize, usize)> = (0..jobs.len()).flat_map(|j| (0..jobs[j].toks.len()).map(move |i| (j, i))).collect();
+            let (gs, hsh) = (SharedMut::new(&mut g), SharedMut::new(&mut hs));
+            let u = &u;
+            pool.run(pairs.len(), &|t| {
+                let (j, i) = pairs[t];
+                let ff = jobs[j].gate.rows;
+                let o = goff[j] + i * ff;
+                // SAFETY: task t touches only its own row of g and its own entry of hs
+                let row = unsafe { gs.slice(o, ff) };
+                for (gv, uv) in row.iter_mut().zip(&u[o..o + ff]) {
+                    *gv = if gelu { ops::gelu(*gv) } else { ops::silu(*gv) } * uv;
+                }
+                let h = unsafe { hsh.slice(hoff[j] + i, 1) };
+                h[0].set(row);
+            });
+        }
+        // down for every job: y[(hoff + i) * ne + r]
+        let mut y = vec![0f32; hn * ne];
+        {
+            let t3 = tasks(&|j| jobs[j].down.rows);
+            let ys = SharedMut::new(&mut y);
+            let hs = &hs;
+            pool.run(t3.len(), &|t| {
+                let (j, r0) = t3[t];
+                let rows = jobs[j].down.rows;
+                let h: Vec<&Act> = hs[hoff[j]..hoff[j] + jobs[j].toks.len()].iter().collect();
+                let mut tmp = [0f32; tessera_cpu::qdot::MAX_N];
+                for r in r0..(r0 + CH).min(rows) {
+                    for (c, grp) in h.chunks(per_pass).enumerate() {
+                        mats[j][2].row_dots(r, grp, &mut tmp[..grp.len()]);
+                        for (kk, v) in tmp[..grp.len()].iter().enumerate() {
+                            // SAFETY: task t writes only rows r0..r0+CH of job j's outputs
+                            let cell = unsafe { ys.slice((hoff[j] + c * per_pass + kk) * ne + r, 1) };
+                            cell[0] = *v;
+                        }
+                    }
+                }
+            });
+        }
+        // weighted sum into each token's output, one task per token
+        let nb = out.len() / ne;
+        let mut by_tok: Vec<Vec<(usize, f32)>> = vec![Vec::new(); nb];
+        for (j, job) in jobs.iter().enumerate() {
+            for (i, &(b, w)) in job.toks.iter().enumerate() {
+                by_tok[b].push((hoff[j] + i, w));
+            }
+        }
+        let os = SharedMut::new(out);
+        let y = &y;
+        pool.run(nb, &|b| {
+            // SAFETY: task b writes only row b
+            let or = unsafe { os.slice(b * ne, ne) };
+            for &(h, w) in &by_tok[b] {
+                for (o, v) in or.iter_mut().zip(&y[h * ne..(h + 1) * ne]) {
+                    *o += w * v;
+                }
+            }
+        });
+    }
+}
+
+/// One expert's share of a batch: its weights and the (token, weight) pairs routed to it.
+struct ExpertJob {
+    gate: TRef,
+    up: TRef,
+    down: TRef,
+    toks: Vec<(usize, f32)>,
 }
 
 /// The 8-bit activations of every token's row of `x` (after the RMS norm with `w`, if given), one task per token.

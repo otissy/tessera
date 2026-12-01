@@ -1,10 +1,11 @@
 //! Hand-written AVX2 kernels for the most used formats: Q4_0, Q8_0, Q4_K, Q5_K, Q6_K (Q4_K_M / Q5_K_M / Q8_0
-//! models are almost entirely these). Each takes one weight row and up to 8 activations, so the weights are
+//! models are almost entirely these) and IQ4_XS, IQ2_XXS, IQ2_XS, IQ3_XXS (the low-bit MoE quants). Each takes one weight row and up to 8 activations, so the weights are
 //! unpacked once and used for every activation (prompt processing). Same arithmetic as the portable kernels:
 //! integer dot products per block, scaled to f32 per block.
 #![cfg(target_arch = "x86_64")]
 
-use crate::qdot::{Act, Kind};
+use crate::grids::{IQ2XS_GRID, IQ2XXS_GRID, IQ3XXS_GRID};
+use crate::qdot::{Act, Kind, KV4};
 use std::arch::x86_64::*;
 
 pub const MAX_N: usize = 8;
@@ -50,7 +51,7 @@ unsafe fn loadb(p: &[u8]) -> __m256i {
 
 /// Whether this module has a kernel for `kind`.
 pub fn has(kind: Kind) -> bool {
-    matches!(kind, Kind::Q4_0 | Kind::Q8_0 | Kind::Q4K | Kind::Q5K | Kind::Q6K)
+    matches!(kind, Kind::Q4_0 | Kind::Q8_0 | Kind::Q4K | Kind::Q5K | Kind::Q6K | Kind::Iq4Xs | Kind::Iq2Xxs | Kind::Iq2Xs | Kind::Iq3Xxs)
 }
 
 /// out[n] = row . acts[n] for n < acts.len() <= MAX_N.
@@ -77,6 +78,10 @@ pub unsafe fn rows_dot(kind: Kind, row: &[u8], acts: &[&Act], out: &mut [f32]) {
         Kind::Q4K => go!(q4_k),
         Kind::Q5K => go!(q5_k),
         Kind::Q6K => go!(q6_k),
+        Kind::Iq4Xs => go!(iq4_xs),
+        Kind::Iq2Xxs => go!(iq2_xxs),
+        Kind::Iq2Xs => go!(iq2_xs),
+        Kind::Iq3Xxs => go!(iq3_xxs),
         _ => unreachable!(),
     }
 }
@@ -269,6 +274,177 @@ unsafe fn q6_k<const N: usize>(row: &[u8], acts: &[&Act], out: &mut [f32]) {
         }
     }
     for k in 0..n {
+        out[k] = hsum(acc[k]);
+    }
+}
+
+/// IQ4_XS: 4-bit indices into a 16-value table (one byte shuffle), a 6-bit scale per 32 values.
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn iq4_xs<const N: usize>(row: &[u8], acts: &[&Act], out: &mut [f32]) {
+    let mut acc = [_mm256_setzero_ps(); N];
+    let tbl = _mm256_broadcastsi128_si256(_mm_loadu_si128(KV4.as_ptr() as *const __m128i));
+    let low = _mm256_set1_epi8(0x0f);
+    for (i, b) in row.chunks_exact(136).enumerate() {
+        let d = f16(b, 0);
+        let sh = u16::from_le_bytes([b[2], b[3]]) as i32;
+        let mut sumi = [_mm256_setzero_si256(); N];
+        for ib in 0..8 {
+            let ls = (((b[4 + ib / 2] >> (4 * (ib % 2))) & 0x0f) as i32 | ((sh >> (2 * ib)) & 3) << 4) - 32;
+            let t = _mm_loadu_si128(b[8 + 16 * ib..].as_ptr() as *const __m128i);
+            let qx = _mm256_shuffle_epi8(tbl, _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(t, 4), t), low));
+            let ax = _mm256_sign_epi8(qx, qx);
+            let scl = _mm256_set1_epi16(ls as i16);
+            for k in 0..N {
+                let y = load(&acts[k].q256.get_unchecked(i).qs[32 * ib..]);
+                let p = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(y, qx)), scl);
+                sumi[k] = _mm256_add_epi32(sumi[k], p);
+            }
+        }
+        for k in 0..N {
+            let yd = acts[k].q256.get_unchecked(i).d;
+            acc[k] = _mm256_fmadd_ps(_mm256_set1_ps(d * yd), _mm256_cvtepi32_ps(sumi[k]), acc[k]);
+        }
+    }
+    for k in 0..N {
+        out[k] = hsum(acc[k]);
+    }
+}
+
+// ---- grid I-quants (IQ2_XXS, IQ2_XS, IQ3_XXS): four grid entries gathered into one vector, the signs applied to
+// the activation with sign_epi8, one maddubs per 32 values (ggml's AVX2 approach) ----
+
+/// The 8 sign bytes (+1 / -1) for a 7-bit sign index: bit j negative, the 8th sign makes the count even.
+const fn signs8() -> [u64; 128] {
+    let mut t = [0u64; 128];
+    let mut i = 0;
+    while i < 128 {
+        let s = i as u32 | ((i as u32).count_ones() & 1) << 7;
+        let mut v = 0u64;
+        let mut j = 0;
+        while j < 8 {
+            let b: u64 = if s & (1 << j) != 0 { 0xff } else { 0x01 };
+            v |= b << (8 * j);
+            j += 1;
+        }
+        t[i] = v;
+        i += 1;
+    }
+    t
+}
+static SIGNS8: [u64; 128] = signs8();
+
+#[inline(always)]
+fn u16le(b: &[u8], o: usize) -> usize {
+    u16::from_le_bytes([b[o], b[o + 1]]) as usize
+}
+#[inline(always)]
+fn u32le(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn iq2_xxs<const N: usize>(row: &[u8], acts: &[&Act], out: &mut [f32]) {
+    let mut acc = [_mm256_setzero_ps(); N];
+    for (i, b) in row.chunks_exact(66).enumerate() {
+        let d = f16(b, 0);
+        let mut sumi = [_mm256_setzero_si256(); N];
+        for ib in 0..8 {
+            let o = 2 + 8 * ib;
+            let a1 = u32le(b, o + 4);
+            let grid = _mm256_set_epi64x(
+                IQ2XXS_GRID[b[o + 3] as usize] as i64,
+                IQ2XXS_GRID[b[o + 2] as usize] as i64,
+                IQ2XXS_GRID[b[o + 1] as usize] as i64,
+                IQ2XXS_GRID[b[o] as usize] as i64,
+            );
+            let signs = _mm256_set_epi64x(
+                SIGNS8[((a1 >> 21) & 127) as usize] as i64,
+                SIGNS8[((a1 >> 14) & 127) as usize] as i64,
+                SIGNS8[((a1 >> 7) & 127) as usize] as i64,
+                SIGNS8[(a1 & 127) as usize] as i64,
+            );
+            let scl = _mm256_set1_epi16(2 * (a1 >> 28) as i16 + 1);
+            for k in 0..N {
+                let y = load(&acts[k].q256.get_unchecked(i).qs[32 * ib..]);
+                let p = _mm256_madd_epi16(_mm256_maddubs_epi16(grid, _mm256_sign_epi8(y, signs)), scl);
+                sumi[k] = _mm256_add_epi32(sumi[k], p);
+            }
+        }
+        for k in 0..N {
+            let yd = acts[k].q256.get_unchecked(i).d;
+            acc[k] = _mm256_fmadd_ps(_mm256_set1_ps(d * yd * 0.125), _mm256_cvtepi32_ps(sumi[k]), acc[k]);
+        }
+    }
+    for k in 0..N {
+        out[k] = hsum(acc[k]);
+    }
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn iq2_xs<const N: usize>(row: &[u8], acts: &[&Act], out: &mut [f32]) {
+    let mut acc = [_mm256_setzero_ps(); N];
+    for (i, b) in row.chunks_exact(74).enumerate() {
+        let d = f16(b, 0);
+        let mut sumi = [_mm256_setzero_si256(); N];
+        for ib in 0..8 {
+            let q = |l: usize| u16le(b, 2 + 2 * (4 * ib + l));
+            let (q0, q1, q2, q3) = (q(0), q(1), q(2), q(3));
+            let grid = _mm256_set_epi64x(
+                IQ2XS_GRID[q3 & 511] as i64,
+                IQ2XS_GRID[q2 & 511] as i64,
+                IQ2XS_GRID[q1 & 511] as i64,
+                IQ2XS_GRID[q0 & 511] as i64,
+            );
+            let signs = _mm256_set_epi64x(SIGNS8[q3 >> 9] as i64, SIGNS8[q2 >> 9] as i64, SIGNS8[q1 >> 9] as i64, SIGNS8[q0 >> 9] as i64);
+            let sc = b[66 + ib];
+            // groups 0-1 (low 16 bytes) take the low scale, groups 2-3 the high one
+            let scl = _mm256_set_m128i(_mm_set1_epi16(2 * (sc >> 4) as i16 + 1), _mm_set1_epi16(2 * (sc & 0x0f) as i16 + 1));
+            for k in 0..N {
+                let y = load(&acts[k].q256.get_unchecked(i).qs[32 * ib..]);
+                let p = _mm256_madd_epi16(_mm256_maddubs_epi16(grid, _mm256_sign_epi8(y, signs)), scl);
+                sumi[k] = _mm256_add_epi32(sumi[k], p);
+            }
+        }
+        for k in 0..N {
+            let yd = acts[k].q256.get_unchecked(i).d;
+            acc[k] = _mm256_fmadd_ps(_mm256_set1_ps(d * yd * 0.125), _mm256_cvtepi32_ps(sumi[k]), acc[k]);
+        }
+    }
+    for k in 0..N {
+        out[k] = hsum(acc[k]);
+    }
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn iq3_xxs<const N: usize>(row: &[u8], acts: &[&Act], out: &mut [f32]) {
+    let mut acc = [_mm256_setzero_ps(); N];
+    for (i, b) in row.chunks_exact(98).enumerate() {
+        let d = f16(b, 0);
+        let qs = &b[2..66];
+        let mut sumi = [_mm256_setzero_si256(); N];
+        for ib in 0..8 {
+            let aux = u32le(b, 66 + 4 * ib);
+            let g = |j: usize| IQ3XXS_GRID[qs[8 * ib + j] as usize] as i32;
+            let grid = _mm256_set_epi32(g(7), g(6), g(5), g(4), g(3), g(2), g(1), g(0));
+            let signs = _mm256_set_epi64x(
+                SIGNS8[((aux >> 21) & 127) as usize] as i64,
+                SIGNS8[((aux >> 14) & 127) as usize] as i64,
+                SIGNS8[((aux >> 7) & 127) as usize] as i64,
+                SIGNS8[(aux & 127) as usize] as i64,
+            );
+            let scl = _mm256_set1_epi16(2 * (aux >> 28) as i16 + 1);
+            for k in 0..N {
+                let y = load(&acts[k].q256.get_unchecked(i).qs[32 * ib..]);
+                let p = _mm256_madd_epi16(_mm256_maddubs_epi16(grid, _mm256_sign_epi8(y, signs)), scl);
+                sumi[k] = _mm256_add_epi32(sumi[k], p);
+            }
+        }
+        for k in 0..N {
+            let yd = acts[k].q256.get_unchecked(i).d;
+            acc[k] = _mm256_fmadd_ps(_mm256_set1_ps(d * yd * 0.25), _mm256_cvtepi32_ps(sumi[k]), acc[k]);
+        }
+    }
+    for k in 0..N {
         out[k] = hsum(acc[k]);
     }
 }

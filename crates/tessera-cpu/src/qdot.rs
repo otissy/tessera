@@ -83,7 +83,8 @@ impl Act {
                 }
                 let mut b = Q8b256 { d: 0.0, qs: [0; 256], bsums: [0; 16] };
                 if max != 0.0 {
-                    let iscale = -128.0 / max;
+                    // -127 as current ggml uses (never -128, so the AVX2 I-quant kernels can flip signs of it)
+                    let iscale = -127.0 / max;
                     for (q, v) in b.qs.iter_mut().zip(c) {
                         *q = nearest(iscale * v).min(127) as i8;
                     }
@@ -410,7 +411,7 @@ fn q8_0(w: &[u8], y: &[Q8b32]) -> f32 {
     sum
 }
 
-const KV4: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+pub(crate) const KV4: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
 #[inline(always)]
 fn iq4_nl(w: &[u8], y: &[Q8b32]) -> f32 {
