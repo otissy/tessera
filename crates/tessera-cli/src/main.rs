@@ -16,6 +16,7 @@ const USAGE: &str = "usage:
   tessera inspect  <model.gguf>
   tessera tokenize <model.gguf> <text>
   tessera bench    <model.gguf> [-p prompt_tokens] [-n gen_tokens] [--threads n]
+  tessera check    <model.gguf> <prompt> <continuation>   (how Tessera ranks each token of another engine's text)
   tessera run      <model.gguf> [-n tokens] [--temp t] [--top-k k] [--top-p p] [--seed s] [--ctx n] [--threads n] [--no-display-prompt] <prompt>";
 
 fn main() -> ExitCode {
@@ -25,6 +26,7 @@ fn main() -> ExitCode {
         Some("tokenize") if args.len() == 3 => tokenize(&args[1], &args[2]),
         Some("run") if args.len() >= 3 => run(&args[1..]),
         Some("bench") if args.len() >= 2 => bench(&args[1..]),
+        Some("check") if args.len() == 4 => check(&args[1], &args[2], &args[3]),
         Some("--version") | Some("-V") => {
             println!("tessera {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -41,6 +43,38 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Feed `prompt` + `continuation` (text another engine generated greedily) and report, for every continuation
+/// token, where it ranks in Tessera's own prediction. Rank 1 everywhere = same greedy text; rank 2 with a tiny
+/// probability gap = a near-tie that rounding can flip either way.
+fn check(model: &str, prompt: &str, cont: &str) -> Result<(), String> {
+    let model = Model::open(model)?;
+    let tok = &model.tokenizer;
+    let p = tok.encode(prompt, true, true);
+    let full = tok.encode(&format!("{prompt}{cont}"), true, true);
+    if full.len() <= p.len() || full[..p.len()] != p[..] {
+        return Err("the continuation doesn't extend the prompt's tokens cleanly".into());
+    }
+    let mut sess = Session::new(&model, full.len() + 1, std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let mut logits = sess.forward_batch(&p)?.to_vec();
+    let (mut top1, mut worst, mut worst_gap) = (0usize, 1usize, 0f32);
+    let n = full.len() - p.len();
+    for &t in &full[p.len()..] {
+        let lt = logits[t as usize];
+        let rank = 1 + logits.iter().filter(|&&v| v > lt).count();
+        let best = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if rank == 1 {
+            top1 += 1;
+        }
+        if rank > worst || (rank == worst && best - lt > worst_gap) {
+            worst = rank;
+            worst_gap = best - lt;
+        }
+        logits = sess.forward(t)?.to_vec();
+    }
+    println!("check: {n} tokens, {top1} ranked first, worst rank {worst} (logit gap {worst_gap:.3})");
+    Ok(())
 }
 
 /// Speed test like llama-bench: prompt processing (pp) and token generation (tg), tokens per second.

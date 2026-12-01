@@ -66,9 +66,16 @@ for spec in sys.argv[3:]:
     elif a == b:
         print("  generation: identical")
     else:
-        # llama.cpp rounds activations to 8 bits for quantised dot products, so a late divergence is expected;
-        # an early one means a bug.
+        # Greedy text can flip at a near-tie (llama.cpp itself picks different kernels on different CPUs), so check
+        # how Tessera ranks every token of llama.cpp's text instead: each must be Tessera's 1st choice or a close 2nd.
         print(f"  generation: same for the first {common} characters, then differs")
-        failed |= common < 40
+        _, c, ec = sh([tessera, "check", model, prompt, a])
+        line = (c.strip().splitlines() or ["(nothing)"])[-1]
+        print("  " + line if line else "  check failed: " + ec[-500:])
+        import re
+        m = re.search(r"(\d+) tokens, (\d+) ranked first, worst rank (\d+) \(logit gap ([\d.]+)\)", line)
+        ok = bool(m) and int(m.group(3)) <= 2 and float(m.group(4)) < 0.5 and int(m.group(2)) >= int(m.group(1)) - 2
+        print("  near-tie only: OK" if ok else "  REAL DIFFERENCE")
+        failed |= not ok
 
 sys.exit(1 if failed else 0)
