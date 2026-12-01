@@ -1441,8 +1441,9 @@ impl<'m> Session<'m> {
         let scale = 1.0 / (d as f32).sqrt();
         let eps = hp.eps;
         let pool = tessera_cpu::pool::global();
+        // causal depthwise conv over [the last kc-1 inputs | this token] for every token, then SiLU (per channel in
+        // token order: the history moves along)
         for b in 0..nb {
-            // causal depthwise conv over [the last kc-1 inputs | this one], then SiLU
             let xin = &mut qkv[b * conv_dim..(b + 1) * conv_dim];
             for (c, xc) in xin.iter_mut().enumerate() {
                 let w = &g.conv[c * kc..(c + 1) * kc];
@@ -1460,33 +1461,42 @@ impl<'m> Session<'m> {
                 let n = (h.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
                 h.iter_mut().for_each(|v| *v /= n);
             }
-            let (q, rest) = xin.split_at(key_dim);
-            let (k, v) = rest.split_at(key_dim);
-            let (bb, ab) = (&beta[b * nv..(b + 1) * nv], &alpha[b * nv..(b + 1) * nv]);
+        }
+        // the delta rule: one task per value head, running through all tokens of the batch with its own state
+        {
+            let (qkv, beta, alpha) = (&qkv, &beta, &alpha);
             let (ssh, ysh) = (SharedMut::new(&mut rec.s), SharedMut::new(&mut y));
             pool.run(nv, &|h| {
                 let kh = h % nk;
-                let (qh, kh, vh) = (&q[kh * d..(kh + 1) * d], &k[kh * d..(kh + 1) * d], &v[h * d..(h + 1) * d]);
-                let bt = 1.0 / (1.0 + (-bb[h]).exp());
-                let x = ab[h] + g.dt_bias[h];
-                let softplus = if x > 20.0 { x } else { x.exp().ln_1p() };
-                let decay = (softplus * g.a[h]).exp();
-                // SAFETY: head h owns its state rows and its output slice
+                // SAFETY: head h owns its state rows and its output slices
                 let s = unsafe { ssh.slice(h * d * d, d * d) };
-                let yh = unsafe { ysh.slice(b * vdim + h * d, d) };
-                for (j, row) in s.chunks_exact_mut(d).enumerate() {
-                    let mut sk = 0.0;
-                    for (r, kv) in row.iter_mut().zip(kh) {
-                        *r *= decay;
-                        sk += *r * kv;
+                for b in 0..nb {
+                    let xb = &qkv[b * conv_dim..(b + 1) * conv_dim];
+                    let (qh, kv, vh) = (&xb[kh * d..(kh + 1) * d], &xb[key_dim + kh * d..key_dim + (kh + 1) * d], &xb[2 * key_dim + h * d..2 * key_dim + (h + 1) * d]);
+                    let bt = 1.0 / (1.0 + (-beta[b * nv + h]).exp());
+                    let x = alpha[b * nv + h] + g.dt_bias[h];
+                    let softplus = if x > 20.0 { x } else { x.exp().ln_1p() };
+                    let decay = (softplus * g.a[h]).exp();
+                    let yh = unsafe { ysh.slice(b * vdim + h * d, d) };
+                    for (j, row) in s.chunks_exact_mut(d).enumerate() {
+                        // eight independent sums so the loops vectorise
+                        let mut sk = [0f32; 8];
+                        for ((r8, k8), _) in row.chunks_exact_mut(8).zip(kv.chunks_exact(8)).zip(0..) {
+                            for l in 0..8 {
+                                r8[l] *= decay;
+                                sk[l] += r8[l] * k8[l];
+                            }
+                        }
+                        let delta = (vh[j] - sk.iter().sum::<f32>()) * bt;
+                        let mut o = [0f32; 8];
+                        for ((r8, k8), q8) in row.chunks_exact_mut(8).zip(kv.chunks_exact(8)).zip(qh.chunks_exact(8)) {
+                            for l in 0..8 {
+                                r8[l] += delta * k8[l];
+                                o[l] += r8[l] * q8[l];
+                            }
+                        }
+                        yh[j] = o.iter().sum::<f32>() * scale;
                     }
-                    let delta = (vh[j] - sk) * bt;
-                    let mut o = 0.0;
-                    for ((r, kv), qv) in row.iter_mut().zip(kh).zip(qh) {
-                        *r += delta * kv;
-                        o += *r * qv;
-                    }
-                    yh[j] = o * scale;
                 }
             });
         }

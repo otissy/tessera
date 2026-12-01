@@ -620,7 +620,9 @@ impl Cuda {
                 let total = nbp * cols;
                 self.launch(tf, ((total as u32).div_ceil(256), 1), 256, Args::new().p(x).p(xf).i((nb * cols) as i32).i(total as i32))?;
                 let a = Args::new().p(wf).p(xf).p(y).i(rows as i32).i(cols as i32).i(nbp as i32).i(nb as i32);
-                if let Some(g2) = self.gemm_t2.filter(|_| cols % 32 == 0 && nb >= 128) {
+                // 128 x 128 tiles only when there are enough of them to fill the GPU (about 4 per SM)
+                let big_tiles = rows.div_ceil(128) * nbp.div_ceil(128);
+                if let Some(g2) = self.gemm_t2.filter(|_| cols % 32 == 0 && nb >= 128 && big_tiles >= 4 * self.sms) {
                     return self.launch(g2, ((rows as u32).div_ceil(128), (nbp as u32).div_ceil(128)), 256, a);
                 }
                 if let Some(gt) = self.gemm_t.filter(|_| cols % 32 == 0) {
