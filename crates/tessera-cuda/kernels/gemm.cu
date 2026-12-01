@@ -199,3 +199,150 @@ extern "C" __global__ void __launch_bounds__(256) gemm_f16_t(const __half* w, co
             __syncwarp();
         }
 }
+
+// ---- flash attention on tensor cores (prompts, f16 key/value cache) ----
+// One block (4 warps) per (KV head, 64 rows); a row is a (token, query head) pair as in flash_attn. Two passes over
+// the keys in tiles of 32: the first finds each row's max and sum, the second turns scores into probabilities
+// right away and multiplies them with the values, so the tensor-core accumulators never need rescaling.
+// q: f32 (scaled here); kc, vc: f16 with rows of kv_dim; out: f32. HD = 64 or 128.
+template <int HD>
+__device__ __forceinline__ void flash_tc_body(const float* q, const __half* kc, const __half* vc, float* out, int nb, int n_head,
+                                              int group, int hd, int kv_dim, int pos0, int window, float scale) {
+    constexpr int LQ = HD + 8, LS = 32, LP = 40, BK = 32;
+    __shared__ __align__(32) __half qs[64 * LQ];
+    __shared__ __align__(32) __half ks[BK * LQ];
+    __shared__ __align__(32) __half vs[BK * LQ];
+    __shared__ __align__(32) float ss[4 * 16 * LS];
+    __shared__ __align__(32) __half ps[4 * 16 * LP];
+    const int n_kv = n_head / group, kh = blockIdx.x % n_kv;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, tid = threadIdx.x;
+    const int r0 = blockIdx.y * 64, nr = min(64, nb * group - r0);
+    if (nr <= 0) return;
+    for (int e = tid; e < 64 * HD; e += 128) {
+        const int i = e / HD, d = e - i * HD;
+        float v = 0.f;
+        if (i < nr && d < hd) {
+            const int r = r0 + i, b = r / group, h = kh * group + r % group;
+            v = q[((size_t)b * n_head + h) * hd + d] * scale;
+        }
+        qs[i * LQ + d] = __float2half(v);
+    }
+    // this lane's row (lane / 2) and half of the 32 scores (lane % 2)
+    const int row = lane >> 1, c0 = (lane & 1) * 16;
+    const int ri = warp * 16 + row;
+    const bool live = ri < nr;
+    const int pos = pos0 + (r0 + min(ri, nr - 1)) / group;
+    const int lo = window > 0 ? pos + 1 - window : 0;
+    const int b_first = r0 / group, b_last = (r0 + nr - 1) / group;
+    const int k0 = window > 0 ? max(0, pos0 + b_first + 1 - window) : 0, k1 = pos0 + b_last + 1;
+    float* sw = ss + warp * 16 * LS;
+    __half* pw = ps + warp * 16 * LP;
+    auto load_tile = [&](const __half* src, __half* dst, int t0, int nk) {
+        for (int e = tid; e < BK * (HD / 8); e += 128) {
+            const int k = e / (HD / 8), c = (e % (HD / 8)) * 8;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (k < nk && c < hd) v = *(const uint4*)(src + (size_t)(t0 + k) * kv_dim + (size_t)kh * hd + c);
+            *(uint4*)(dst + k * LQ + c) = v;
+        }
+    };
+    auto scores = [&]() {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+            wmma::fill_fragment(acc, 0.f);
+#pragma unroll
+            for (int kk = 0; kk < HD; kk += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> bm;
+                wmma::load_matrix_sync(a, qs + (warp * 16) * LQ + kk, LQ);
+                wmma::load_matrix_sync(bm, ks + (16 * j) * LQ + kk, LQ);
+                wmma::mma_sync(acc, a, bm, acc);
+            }
+            wmma::store_matrix_sync(sw + 16 * j, acc, LS, wmma::mem_row_major);
+        }
+        __syncwarp();
+    };
+    // pass 1: max and sum per row
+    float m = -1e30f, l = 0.f;
+    __syncthreads();
+    for (int t0 = k0; t0 < k1; t0 += BK) {
+        const int nk = min(BK, k1 - t0);
+        load_tile(kc, ks, t0, nk);
+        __syncthreads();
+        scores();
+        float mx = -1e30f;
+        for (int c = 0; c < 16; ++c) {
+            const int t = t0 + c0 + c;
+            if (live && c0 + c < nk && t <= pos && t >= lo) mx = fmaxf(mx, sw[row * LS + c0 + c]);
+        }
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
+        if (mx > -1e29f) {
+            const float mn = fmaxf(m, mx);
+            float s = 0.f;
+            for (int c = 0; c < 16; ++c) {
+                const int t = t0 + c0 + c;
+                if (live && c0 + c < nk && t <= pos && t >= lo) s += __expf(sw[row * LS + c0 + c] - mn);
+            }
+            s += __shfl_xor_sync(0xffffffff, s, 1);
+            l = l * __expf(m - mn) + s;
+            m = mn;
+        }
+        __syncthreads();
+    }
+    const float il = l > 0.f ? 1.f / l : 0.f;
+    // pass 2: probabilities times values on the tensor cores
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> o[HD / 16];
+#pragma unroll
+    for (int j = 0; j < HD / 16; ++j) wmma::fill_fragment(o[j], 0.f);
+    for (int t0 = k0; t0 < k1; t0 += BK) {
+        const int nk = min(BK, k1 - t0);
+        load_tile(kc, ks, t0, nk);
+        load_tile(vc, vs, t0, nk);
+        __syncthreads();
+        scores();
+        for (int c = 0; c < 16; ++c) {
+            const int t = t0 + c0 + c;
+            const bool ok = live && c0 + c < nk && t <= pos && t >= lo;
+            pw[row * LP + c0 + c] = __float2half(ok ? __expf(sw[row * LS + c0 + c] - m) * il : 0.f);
+        }
+        __syncwarp();
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
+            wmma::load_matrix_sync(a, pw + kk, LP);
+#pragma unroll
+            for (int j = 0; j < HD / 16; ++j) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> bm;
+                wmma::load_matrix_sync(bm, vs + kk * LQ + 16 * j, LQ);
+                wmma::mma_sync(o[j], a, bm, o[j]);
+            }
+        }
+        __syncthreads();
+    }
+    // out: two 16 x 16 pieces at a time through this warp's score scratch
+#pragma unroll
+    for (int j = 0; j < HD / 16; j += 2) {
+        wmma::store_matrix_sync(sw, o[j], LS, wmma::mem_row_major);
+        wmma::store_matrix_sync(sw + 16, o[j + 1], LS, wmma::mem_row_major);
+        __syncwarp();
+        for (int e = lane; e < 16 * 32; e += 32) {
+            const int rr = e >> 5, cc = e & 31, i = warp * 16 + rr, d = 16 * j + cc;
+            if (i < nr && d < hd) {
+                const int r = r0 + i, b = r / group, h = kh * group + r % group;
+                out[((size_t)b * n_head + h) * hd + d] = sw[rr * LS + cc];
+            }
+        }
+        __syncwarp();
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) flash_tc_64(const float* q, const __half* kc, const __half* vc, float* out, int nb,
+                                                             int n_head, int group, int hd, int kv_dim, int pos0, const int* pp,
+                                                             int window, float scale) {
+    flash_tc_body<64>(q, kc, vc, out, nb, n_head, group, hd, kv_dim, pp ? *pp : pos0, window, scale);
+}
+extern "C" __global__ void __launch_bounds__(128) flash_tc_128(const float* q, const __half* kc, const __half* vc, float* out, int nb,
+                                                              int n_head, int group, int hd, int kv_dim, int pos0, const int* pp,
+                                                              int window, float scale) {
+    flash_tc_body<128>(q, kc, vc, out, nb, n_head, group, hd, kv_dim, pp ? *pp : pos0, window, scale);
+}

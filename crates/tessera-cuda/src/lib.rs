@@ -180,6 +180,8 @@ pub struct Cuda {
     gemm: Option<CuFunction>,
     /// the tiled tensor-core GEMM (shared-memory slices, double-buffered)
     gemm_t: Option<CuFunction>,
+    /// flash attention on tensor cores for prompts (f16 cache), by head size 64 / 128
+    flash_tc: Vec<(usize, CuFunction)>,
     f16s: Mutex<(u64, usize, u64, usize)>,
     ops: Vec<(&'static str, CuFunction)>,
     name: String,
@@ -305,6 +307,7 @@ impl Cuda {
             }
             // tensor cores (Volta and newer): a second module; older GPUs can't load it and keep the plain kernels
             let (mut deq, mut to_f16, mut gemm, mut gemm_t) = (Vec::new(), None, None, None);
+            let mut flash_tc = Vec::new();
             if !GEMM_PTX.trim().is_empty() && std::env::var_os("TESSERA_CUDA_NO_TC").is_none() {
                 let src = std::ffi::CString::new(GEMM_PTX).map_err(|_| "PTX contains a zero byte")?;
                 let mut gm = std::ptr::null_mut();
@@ -322,6 +325,13 @@ impl Cuda {
                     to_f16 = g2("to_f16");
                     gemm = g2("gemm_f16");
                     gemm_t = g2("gemm_f16_t").filter(|_| std::env::var_os("TESSERA_CUDA_NO_TILED").is_none());
+                    if std::env::var_os("TESSERA_CUDA_NO_FLASH_TC").is_none() {
+                        for hd in [64usize, 128] {
+                            if let Some(f) = g2(&format!("flash_tc_{hd}")) {
+                                flash_tc.push((hd, f));
+                            }
+                        }
+                    }
                 }
             }
             // whole-layer kernels: optional, older PTX may not have them
@@ -377,6 +387,9 @@ impl Cuda {
                 names.push((*f, format!("experts dp4a gate+up+glu {ty}")));
             }
             kind(&deq, "unpack ", &mut names);
+            for (hd, f) in &flash_tc {
+                names.push((*f, format!("flash attention, tensor cores, head {hd}")));
+            }
             for (f, n) in [(quantize, "quantize_q8"), (to_f16, "to_f16"), (gemm, "gemm_f16 (tensor cores)"), (gemm_t, "gemm_f16_t (tensor cores, tiled)")] {
                 if let Some(f) = f {
                     names.push((f, n.to_string()));
@@ -426,6 +439,7 @@ impl Cuda {
                 to_f16,
                 gemm,
                 gemm_t,
+                flash_tc,
                 f16s: Mutex::new((0, 0, 0, 0)),
                 ops,
                 name,
@@ -726,6 +740,26 @@ impl Graph for Cuda {
         });
         if half && fa.as_ref().map_or(true, |f| self.op(&f.0).is_err()) {
             return Err(format!("the f16 key/value cache needs flash attention for head size {hd}"));
+        }
+        // prompts with the f16 cache: tensor cores
+        if half && nb * group > 8 && hd % 8 == 0 {
+            if let Some(&(_, f)) = self.flash_tc.iter().find(|(m, _)| hd <= *m && (*m == 64 || hd > 64)) {
+                let a = Args::new()
+                    .p(q)
+                    .p(kc)
+                    .p(vc)
+                    .p(out)
+                    .i(nb as i32)
+                    .i(n_head as i32)
+                    .i(group as i32)
+                    .i(hd as i32)
+                    .i(kv_dim as i32)
+                    .i(pos0 as i32)
+                    .p(self.pos_ptr(pos0))
+                    .i(window as i32)
+                    .f(scale);
+                return self.launch(f, ((n_head / group) as u32, (nb * group).div_ceil(64) as u32), 128, a);
+            }
         }
         if let Some((name, rows_per_block, hdm, decode)) = fa.filter(|_| self.flash) {
             if let (Ok(f), Ok(comb)) = (self.op(&name), self.op("flash_combine")) {
