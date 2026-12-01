@@ -641,6 +641,8 @@ template <int R, int BK, int HD, class KV>
 __device__ __forceinline__ void flash_attn_body(float* qs, float* ks, float* vs, const float* q, const KV* kc, const KV* vc,
                                                 float* out, float* part, int nb, int n_head, int group, int hd, int kv_dim,
                                                 int pos0, int window, float scale, int n_split) {
+    constexpr int C = HD / 32;   // value dims per lane (lane + 32 j)
+    constexpr int KS = HD + 4;   // K row stride in shared memory: 16-byte rows, no bank conflicts for 16-byte loads
     const int n_kv = n_head / group;
     const int kh = blockIdx.x % n_kv, split = blockIdx.x / n_kv;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -658,13 +660,20 @@ __device__ __forceinline__ void flash_attn_body(float* qs, float* ks, float* vs,
     const int klo = window > 0 ? max(0, pos0 + b_first + 1 - window) : 0;
     const int per = (khi + 1 - klo + n_split - 1) / n_split;
     const int k0 = klo + split * per, k1 = min(khi + 1, k0 + per);
-    float m[R], l[R], acc[R][HD / 32];
+    // this warp's rows: their positions and the first key each can see
+    int pos[R], lo[R];
+    bool live[R];
+    float m[R], l[R], acc[R][C];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
+        const int i = warp * R + r;
+        live[r] = i < nr;
+        pos[r] = pos0 + (r0 + min(i, nr - 1)) / group;
+        lo[r] = window > 0 ? pos[r] + 1 - window : 0;
         m[r] = -1e30f;
         l[r] = 0.f;
 #pragma unroll
-        for (int j = 0; j < HD / 32; ++j) acc[r][j] = 0.f;
+        for (int j = 0; j < C; ++j) acc[r][j] = 0.f;
     }
     for (int t0 = k0; t0 < k1; t0 += BK) {
         const int nk = min(BK, k1 - t0);
@@ -672,44 +681,56 @@ __device__ __forceinline__ void flash_attn_body(float* qs, float* ks, float* vs,
         for (int e = threadIdx.x; e < nk * hd; e += blockDim.x) {
             const int k = e / hd, d = e - k * hd;
             const size_t off = (size_t)(t0 + k) * kv_dim + kh * hd + d;
-            ks[k * (HD + 1) + d] = KVT<KV>::ld(kc + off);
+            ks[k * KS + d] = KVT<KV>::ld(kc + off);
             vs[k * HD + d] = KVT<KV>::ld(vc + off);
         }
         __syncthreads();
+        // scores: lane = key; the key row is read once for all of the warp's rows
+        float s[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) s[r] = 0.f;
+        if (lane < nk) {
+            const float* kr = ks + lane * KS;
+            for (int d = 0; d < hd; d += 4) {
+                const float4 k4 = *(const float4*)(kr + d);
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const float4 q4 = *(const float4*)(qs + (warp * R + r) * HD + d);
+                    s[r] += q4.x * k4.x + q4.y * k4.y + q4.z * k4.z + q4.w * k4.w;
+                }
+            }
+        }
+        const int t = t0 + lane;
+        float p[R];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            const int i = warp * R + r;
-            if (i < nr) {
-                const int pos = pos0 + (r0 + i) / group;
-                const int lo = window > 0 ? pos + 1 - window : 0;
-                const int t = t0 + lane;
-                float s = -1e30f;
-                if (lane < nk && t <= pos && t >= lo) {
-                    const float* qr = qs + i * HD;
-                    const float* kr = ks + lane * (HD + 1);
-                    float a = 0.f;
-                    for (int d = 0; d < hd; ++d) a += qr[d] * kr[d];
-                    s = a;
-                }
-                float mx = s;
-                for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
-                if (mx > -1e29f) {
-                    const float mn = fmaxf(m[r], mx);
-                    const float corr = __expf(m[r] - mn);
-                    const float p = __expf(s - mn);
-                    float ps = p;
-                    for (int o = 16; o > 0; o >>= 1) ps += __shfl_xor_sync(0xffffffff, ps, o);
-                    l[r] = l[r] * corr + ps;
-                    m[r] = mn;
+            const float sv = (live[r] && lane < nk && t <= pos[r] && t >= lo[r]) ? s[r] : -1e30f;
+            float mx = sv;
+            for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
+            p[r] = 0.f;
+            if (mx > -1e29f) {
+                const float mn = fmaxf(m[r], mx);
+                const float corr = __expf(m[r] - mn);
+                p[r] = __expf(sv - mn);
+                float ps = p[r];
+                for (int o = 16; o > 0; o >>= 1) ps += __shfl_xor_sync(0xffffffff, ps, o);
+                l[r] = l[r] * corr + ps;
+                m[r] = mn;
 #pragma unroll
-                    for (int j = 0; j < HD / 32; ++j) acc[r][j] *= corr;
-                    for (int k = 0; k < nk; ++k) {
-                        const float pk = __shfl_sync(0xffffffff, p, k);
-                        const float* vr = vs + k * HD + lane;
+                for (int j = 0; j < C; ++j) acc[r][j] *= corr;
+            }
+        }
+        // values: each key's row is read once for all rows
+        for (int k = 0; k < nk; ++k) {
+            float v[C];
+            const float* vr = vs + k * HD + lane;
 #pragma unroll
-                        for (int j = 0; j < HD / 32; ++j) acc[r][j] += pk * vr[32 * j];
-                    }
-                }
+            for (int j = 0; j < C; ++j) v[j] = vr[32 * j];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float pk = __shfl_sync(0xffffffff, p[r], k);
+#pragma unroll
+                for (int j = 0; j < C; ++j) acc[r][j] += pk * v[j];
             }
         }
     }
@@ -722,14 +743,14 @@ __device__ __forceinline__ void flash_attn_body(float* qs, float* ks, float* vs,
             if (n_split == 1) {
                 const float inv = l[r] > 0.f ? 1.f / l[r] : 0.f;
 #pragma unroll
-                for (int j = 0; j < HD / 32; ++j) {
+                for (int j = 0; j < C; ++j) {
                     const int d = lane + 32 * j;
                     if (d < hd) out[row * hd + d] = acc[r][j] * inv;
                 }
             } else {
                 float* pr = part + (row * n_split + split) * (HD + 2);
 #pragma unroll
-                for (int j = 0; j < HD / 32; ++j) {
+                for (int j = 0; j < C; ++j) {
                     const int d = lane + 32 * j;
                     if (d < hd) pr[d] = acc[r][j];
                 }
@@ -746,7 +767,9 @@ __device__ __forceinline__ void flash_attn_body(float* qs, float* ks, float* vs,
     extern "C" __global__ void __launch_bounds__(128) NAME(                                                                 \
         const float* q, const KV* kc, const KV* vc, float* out, float* part, int nb, int n_head, int group, int hd,         \
         int kv_dim, int pos0, const int* pp, int window, float scale, int n_split) {                                       \
-        __shared__ float qs[4 * R * HD], ks[BK * (HD + 1)], vs[BK * HD];                                                   \
+        __shared__ __align__(16) float qs[4 * R * HD];                                                                  \
+        __shared__ __align__(16) float ks[BK * (HD + 4)];                                                              \
+        __shared__ float vs[BK * HD];                                                                                  \
         flash_attn_body<R, BK, HD, KV>(qs, ks, vs, q, kc, vc, out, part, nb, n_head, group, hd, kv_dim, pp ? *pp : pos0,    \
                                        window, scale, n_split);                                                             \
     }

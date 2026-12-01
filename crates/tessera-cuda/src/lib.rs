@@ -665,7 +665,7 @@ impl Graph for Cuda {
         // Generation (a few rows per KV head): the decode kernel, its four warps on different keys.
         let half = self.kv_half(hd);
         let h = if half { "_h" } else { "" };
-        let fa = Self::flash_hd(hd).map(|hdm| {
+        let fa = Self::flash_hd(hd).filter(|_| hd % 4 == 0).map(|hdm| {
             let decode = nb * group <= 8 && hd % 8 == 0;
             let rows_per_block = if decode { 8 } else { 4 * 4 * 128 / hdm };
             (if decode { format!("flash_decode{h}_{hdm}") } else { format!("flash_attn{h}_{hdm}") }, rows_per_block, hdm, decode)
