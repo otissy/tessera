@@ -64,6 +64,21 @@ Next: measure the f16 cache + decode kernel + fusions; prompt attention and GEMM
 with register blocking (or repacked rows like llama.cpp's Q4_K 8x8); hybrid MoE (attention on GPU, experts on CPU)
 for MoE models bigger than VRAM; Vulkan speed; API server.
 
+## Status (2026-12-01, evening)
+Same-moment RTX 3050 numbers vs llama.cpp b12870 (generation = 128 tokens after a 512-token prompt):
+- Qwen3-0.6B Q4_K_M: generation 195 vs 210 (93%), prompt 5,450-6,150 vs 10,620.
+- Qwen3.5-0.8B Q8_0: generation 155 vs 150 (103%), prompt 4,890 vs 8,300.
+- CPU, Qwen3-0.6B Q4_K_M, 8 threads: generation 64-67 vs 63.5 (ahead), prompt 322 vs 593.
+Added since: Qwen 3.5 (gated delta-net + gated attention; CPU and CUDA, matches llama.cpp token for token),
+qwen35moe (CPU; shared expert), IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S integer CPU kernels, MoE GPU kernels checked on
+stories15M_MOE, MoE placement "per-token weights first, experts last" for models bigger than VRAM, tensor-core
+flash attention (head 64/128/256), 128x128 GEMM tiles, int8 tensor-core GEMM (MMQ, opt-in: TESSERA_CUDA_MMQ=1, not
+faster yet), CPU AVX2 K-quant overhead cut + rounding fix, 8 tokens per weight pass.
+Most downloaded GGUF architectures now (HF): qwen35 (done), qwen4exp (DeepSeek-V4-style: hyper-connections, sparse
+indexer attention), qwen35moe (CPU done), gemma4 (per-layer embeddings, shared KV, new tokenizer mode).
+Next: MMQ double-buffered/word stores; MTP speculative decoding for Qwen 3.5 (needs 2-8 token dp4a kernels and
+delta-net state snapshots); experts-on-CPU inside the GPU graph (per-layer hand-off); gemma4; qwen4exp; gpt-oss.
+
 ## GPU (user 2026-12-01: CUDA and Vulkan both at once)
 - One backend interface; weights uploaded once in their GGUF block layout; layers that don't fit in VRAM stay on
   the CPU (Strata-style split, chosen automatically from free VRAM; later re-balanced under load).
