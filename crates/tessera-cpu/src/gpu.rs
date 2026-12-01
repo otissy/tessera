@@ -119,6 +119,11 @@ pub trait Graph {
         self.add(x, y, n * rows)?;
         self.rms_norm(x, w, out, n, rows, eps)
     }
+    /// Up to three products of the same input in one step (q, k and v). False: not supported, do them one by one.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul3(&self, _w: [(DevMat, GgmlType, usize); 3], _cols: usize, _x: DevF, _y: [DevF; 3], _nb: usize) -> Result<bool, String> {
+        Ok(false)
+    }
     /// Whether this backend keeps the key/value cache in f16 for heads of `hd` values (then the cache buffers hold
     /// half as many floats, and only `qkv_post` and `attention` touch them).
     fn kv_half(&self, _hd: usize) -> bool {

@@ -811,9 +811,12 @@ impl<'m> Session<'m> {
             } else {
                 gr.rms_norm(s.x, gl.attn_norm, s.xn, ne, nb, eps)?;
             }
-            mm(layer.wq, s.xn, s.q)?;
-            mm(layer.wk, s.xn, s.k)?;
-            mm(layer.wv, s.xn, s.v)?;
+            let d3 = |t: &TRef| (t.dev.expect("on the GPU"), t.ty, t.rows);
+            if !gr.matmul3([d3(&layer.wq), d3(&layer.wk), d3(&layer.wv)], ne, s.xn, [s.q, s.k, s.v], nb)? {
+                mm(layer.wq, s.xn, s.q)?;
+                mm(layer.wk, s.xn, s.k)?;
+                mm(layer.wv, s.xn, s.v)?;
+            }
             let (base, pscale) = if layer.swa { (hp.rope_base_swa, 1.0) } else { (hp.rope_base, hp.rope_pos_scale) };
             let post = QkvPost {
                 q: s.q,

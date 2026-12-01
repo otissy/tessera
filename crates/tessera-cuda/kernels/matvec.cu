@@ -1175,3 +1175,73 @@ FLASH_DEC(256, flash_decode_256, float)
 FLASH_DEC(64, flash_decode_h_64, __half)
 FLASH_DEC(128, flash_decode_h_128, __half)
 FLASH_DEC(256, flash_decode_h_256, __half)
+
+// ---- fewer launches per generated token ----
+
+// The RMS norm (optionally after the residual add, x += y) that also writes the 8-bit copy of its output for the
+// dp4a products that follow (xq, xd as quantize_q8 makes them). One row, one block of 256 threads; n % 32 == 0.
+extern "C" __global__ void rms_norm_q8(float* x, const float* y, const float* w, float* out, signed char* xq, float* xd, int n,
+                                       float eps) {
+    __shared__ float red[256];
+    float s = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        float v = x[i];
+        if (y) {
+            v += y[i];
+            x[i] = v;
+        }
+        s += v * v;
+    }
+    red[threadIdx.x] = s;
+    __syncthreads();
+    for (int k = blockDim.x / 2; k > 0; k >>= 1) {
+        if (threadIdx.x < k) red[threadIdx.x] += red[threadIdx.x + k];
+        __syncthreads();
+    }
+    const float scale = rsqrtf(red[0] / n + eps);
+    const int lane = threadIdx.x & 31;
+    // whole warps step together so each 32-value group is one warp (for its max)
+    for (int base = 0; base < n; base += blockDim.x) {
+        const int i = base + threadIdx.x;
+        const bool ok = i < n;
+        const float v = ok ? x[i] * scale * w[i] : 0.f;
+        float a = fabsf(v);
+        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
+        const float d = a / 127.f;
+        if (ok) {
+            out[i] = v;
+            xq[i] = (signed char)(d == 0.f ? 0 : __float2int_rn(v / d));
+            if (lane == 0) xd[i >> 5] = d;
+        }
+    }
+}
+
+// q, k and v (or any up to three matrices on the same input) in one launch, dp4a: rows 0..r0-1 are matrix 0, the
+// next r1 matrix 1, the next r2 matrix 2. t*: ggml type ids (8 Q8_0, 2 Q4_0, 12 Q4_K, 14 Q6_K).
+__device__ __forceinline__ float dot_any(int t, const u8* w, int row, const signed char* xq, const float* xd, int cols, int lane) {
+    switch (t) {
+        case 8: return dot_q8_0(w + (size_t)row * (cols / 32) * 34, xq, xd, cols / 32, lane);
+        case 2: return dot_q4_0(w + (size_t)row * (cols / 32) * 18, xq, xd, cols / 32, lane);
+        case 12: return dot_q4_k(w + (size_t)row * (cols / 256) * 144, xq, xd, cols / 256, lane);
+        default: return dot_q6_k(w + (size_t)row * (cols / 256) * 210, xq, xd, cols / 256, lane);
+    }
+}
+extern "C" __global__ void mvq3(const u8* w0, const u8* w1, const u8* w2, int t0, int t1, int t2, int r0, int r1, int r2,
+                                const signed char* xq, const float* xd, float* y0, float* y1, float* y2, int cols) {
+    int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const u8* w;
+    float* y;
+    int t;
+    if (row < r0) {
+        w = w0; y = y0; t = t0;
+    } else if (row < r0 + r1) {
+        row -= r0; w = w1; y = y1; t = t1;
+    } else if (row < r0 + r1 + r2) {
+        row -= r0 + r1; w = w2; y = y2; t = t2;
+    } else {
+        return;
+    }
+    const float v = dot_any(t, w, row, xq, xd, cols, lane);
+    if (lane == 0) y[row] = v;
+}

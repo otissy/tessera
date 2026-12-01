@@ -323,7 +323,7 @@ impl Cuda {
                 "rms_norm", "rope", "attention", "add", "add_bias", "glu", "store_kv", "attention2", "rope_x", "store_kv_x", "attention2_x", "flash_attn_64",
                 "flash_attn_128", "flash_attn_256", "flash_combine", "add_rms_norm", "qkv_post", "moe_route", "moe_combine", "qkv_post_h",
                 "flash_attn_h_64", "flash_attn_h_128", "flash_attn_h_256", "flash_decode_64", "flash_decode_128", "flash_decode_256",
-                "flash_decode_h_64", "flash_decode_h_128", "flash_decode_h_256",
+                "flash_decode_h_64", "flash_decode_h_128", "flash_decode_h_256", "rms_norm_q8", "mvq3",
             ] {
                 let mut f = std::ptr::null_mut();
                 let kn = std::ffi::CString::new(k).unwrap();
@@ -592,6 +592,22 @@ impl Cuda {
         self.replayable.store(false, Ordering::Relaxed);
     }
 
+    /// One row's RMS norm (after the residual add when y != 0) that also leaves the 8-bit copy of its output in the
+    /// dp4a scratch, so the products that follow skip their quantise launch. False: not available here.
+    fn norm_q8(&self, x: DevF, y: DevF, w: DevF, out: DevF, n: usize, eps: f32) -> Result<bool, String> {
+        let Ok(f) = self.op("rms_norm_q8") else { return Ok(false) };
+        if self.quantize.is_none() || n % 32 != 0 || std::env::var_os("TESSERA_CUDA_NO_FUSE").is_some() || std::env::var_os("TESSERA_CUDA_NO_DP4A").is_some() {
+            return Ok(false);
+        }
+        let sc = *self.q8.lock().unwrap_or_else(|e| e.into_inner());
+        if sc.2 < n {
+            return Ok(false);
+        }
+        self.launch(f, (1, 1), 256, Args::new().p(x).p(y).p(w).p(out).p(sc.0).p(sc.1).i(n as i32).f(eps))?;
+        *self.q8_src.lock().unwrap_or_else(|e| e.into_inner()) = Some((out, n));
+        Ok(true)
+    }
+
     /// The flash attention variant (largest head size) for heads of `hd` values.
     fn flash_hd(hd: usize) -> Option<usize> {
         match hd {
@@ -643,6 +659,9 @@ impl Graph for Cuda {
     }
 
     fn rms_norm(&self, x: DevF, w: DevF, out: DevF, n: usize, rows: usize, eps: f32) -> Result<(), String> {
+        if rows == 1 && out != x && self.norm_q8(x, 0, w, out, n, eps)? {
+            return Ok(());
+        }
         self.launch(self.op("rms_norm")?, (rows as u32, 1), 256, Args::new().p(x).p(w).p(out).i(n as i32).f(eps))
     }
 
@@ -749,6 +768,9 @@ impl Graph for Cuda {
     }
 
     fn add_rms_norm(&self, x: DevF, y: DevF, w: DevF, out: DevF, n: usize, rows: usize, eps: f32) -> Result<(), String> {
+        if rows == 1 && self.norm_q8(x, y, w, out, n, eps)? {
+            return Ok(());
+        }
         match self.op("add_rms_norm") {
             Ok(f) => self.launch(f, (rows as u32, 1), 256, Args::new().p(x).p(y).p(w).p(out).i(n as i32).f(eps)),
             Err(_) => {
@@ -756,6 +778,51 @@ impl Graph for Cuda {
                 self.rms_norm(x, w, out, n, rows, eps)
             }
         }
+    }
+
+    fn matmul3(&self, w: [(DevMat, GgmlType, usize); 3], cols: usize, x: DevF, y: [DevF; 3], nb: usize) -> Result<bool, String> {
+        let id = |t: GgmlType| match t {
+            GgmlType::Q8_0 => Some((8, 32)),
+            GgmlType::Q4_0 => Some((2, 32)),
+            GgmlType::Q4K => Some((12, 256)),
+            GgmlType::Q6K => Some((14, 256)),
+            _ => None,
+        };
+        let (Ok(f), Some(q)) = (self.op("mvq3"), self.quantize) else { return Ok(false) };
+        if nb != 1 || std::env::var_os("TESSERA_CUDA_NO_FUSE").is_some() || std::env::var_os("TESSERA_CUDA_NO_DP4A").is_some() {
+            return Ok(false);
+        }
+        let mut ts = [0i32; 3];
+        for (k, (_, t, _)) in w.iter().enumerate() {
+            match id(*t) {
+                Some((tid, qk)) if cols % qk == 0 => ts[k] = tid,
+                _ => return Ok(false),
+            }
+        }
+        let sc = *self.q8.lock().unwrap_or_else(|e| e.into_inner());
+        if sc.2 < cols {
+            return Ok(false);
+        }
+        self.quantize_once(q, x, cols, sc.0, sc.1)?;
+        let rows: usize = w.iter().map(|e| e.2).sum();
+        let a = Args::new()
+            .p(self.base(w[0].0))
+            .p(self.base(w[1].0))
+            .p(self.base(w[2].0))
+            .i(ts[0])
+            .i(ts[1])
+            .i(ts[2])
+            .i(w[0].2 as i32)
+            .i(w[1].2 as i32)
+            .i(w[2].2 as i32)
+            .p(sc.0)
+            .p(sc.1)
+            .p(y[0])
+            .p(y[1])
+            .p(y[2])
+            .i(cols as i32);
+        self.launch_keep(f, ((rows as u32).div_ceil(4), 1), 128, a)?;
+        Ok(true)
     }
 
     fn kv_half(&self, hd: usize) -> bool {
