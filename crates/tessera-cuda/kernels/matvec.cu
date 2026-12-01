@@ -156,3 +156,116 @@ KERNEL(q4_k, Q4_K)
 KERNEL(q5_k, Q5_K)
 KERNEL(q6_k, Q6_K)
 KERNEL(iq4_xs, IQ4_XS)
+
+// ---- the rest of a layer, so activations stay on the GPU (one sync per forward pass) ----
+
+// out[r] = x[r] / rms(x[r]) * w, one block (256 threads) per row of n values; in place allowed
+extern "C" __global__ void rms_norm(const float* x, const float* w, float* out, int n, float eps) {
+    const float* xr = x + (size_t)blockIdx.x * n;
+    float* yr = out + (size_t)blockIdx.x * n;
+    __shared__ float red[256];
+    float s = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s += xr[i] * xr[i];
+    red[threadIdx.x] = s;
+    __syncthreads();
+    for (int k = blockDim.x / 2; k > 0; k >>= 1) {
+        if (threadIdx.x < k) red[threadIdx.x] += red[threadIdx.x + k];
+        __syncthreads();
+    }
+    float scale = rsqrtf(red[0] / n + eps);
+    __syncthreads();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * scale * w[i];
+}
+
+// rotary embedding of `heads` heads of `hd` values per token; token b sits at position pos0 + b
+// (positions multiplied by pscale); first n_dims values rotated; freq factors optional
+extern "C" __global__ void rope(float* x, int heads, int hd, int n_dims, int pos0, float pscale, float base, const float* ff, int neox) {
+    int b = blockIdx.y, h = blockIdx.x, i = threadIdx.x;  // i: pair index
+    if (i >= n_dims / 2) return;
+    float* v = x + ((size_t)b * heads + h) * hd;
+    float theta = (pos0 + b) * pscale * powf(base, -(2.f * i) / n_dims);
+    if (ff) theta /= ff[i];
+    float s, c;
+    sincosf(theta, &s, &c);
+    int a = neox ? i : 2 * i, bb = neox ? i + n_dims / 2 : 2 * i + 1;
+    float x0 = v[a], x1 = v[bb];
+    v[a] = x0 * c - x1 * s;
+    v[bb] = x0 * s + x1 * c;
+}
+
+// attention for token b (position pos0 + b), head h: softmax(q.k * scale) over the visible keys, then the
+// weighted sum of values. One block (128 threads) per (head, token); scores in `scratch` (n_ctx per block).
+extern "C" __global__ void attention(const float* q, const float* kc, const float* vc, float* out, float* scratch,
+                                     int n_head, int group, int hd, int kv_dim, int pos0, int window, float scale, int n_ctx) {
+    int h = blockIdx.x, b = blockIdx.y, kh = h / group;
+    int pos = pos0 + b;
+    int first = window > 0 ? max(0, pos + 1 - window) : 0;
+    int n = pos + 1 - first;
+    const float* qh = q + ((size_t)b * n_head + h) * hd;
+    float* sc = scratch + ((size_t)b * n_head + h) * n_ctx;
+    __shared__ float red[128];
+    float mx = -1e30f;
+    for (int t = threadIdx.x; t < n; t += blockDim.x) {
+        const float* k = kc + (size_t)(first + t) * kv_dim + kh * hd;
+        float s = 0.f;
+        for (int d = 0; d < hd; ++d) s += qh[d] * k[d];
+        s *= scale;
+        sc[t] = s;
+        mx = fmaxf(mx, s);
+    }
+    red[threadIdx.x] = mx;
+    __syncthreads();
+    for (int k = blockDim.x / 2; k > 0; k >>= 1) {
+        if (threadIdx.x < k) red[threadIdx.x] = fmaxf(red[threadIdx.x], red[threadIdx.x + k]);
+        __syncthreads();
+    }
+    mx = red[0];
+    __syncthreads();
+    float sum = 0.f;
+    for (int t = threadIdx.x; t < n; t += blockDim.x) {
+        float e = __expf(sc[t] - mx);
+        sc[t] = e;
+        sum += e;
+    }
+    red[threadIdx.x] = sum;
+    __syncthreads();
+    for (int k = blockDim.x / 2; k > 0; k >>= 1) {
+        if (threadIdx.x < k) red[threadIdx.x] += red[threadIdx.x + k];
+        __syncthreads();
+    }
+    float inv = 1.f / red[0];
+    __syncthreads();
+    float* o = out + ((size_t)b * n_head + h) * hd;
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) {
+        float acc = 0.f;
+        for (int t = 0; t < n; ++t) acc += sc[t] * vc[(size_t)(first + t) * kv_dim + kh * hd + d];
+        o[d] = acc * inv;
+    }
+}
+
+// x += y
+extern "C" __global__ void add(float* x, const float* y, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] += y[i];
+}
+
+// x[b][i] += bias[i] for nb rows of n
+extern "C" __global__ void add_bias(float* x, const float* bias, int n, int total) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) x[i] += bias[i % n];
+}
+
+// g = act(g) * u (act 0: SiLU, 1: GELU tanh)
+extern "C" __global__ void glu(float* g, const float* u, int n, int gelu) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float x = g[i];
+    float a = gelu ? 0.5f * x * (1.f + tanhf(0.7978846f * x * (1.f + 0.044715f * x * x))) : x / (1.f + __expf(-x));
+    g[i] = a * u[i];
+}
+
+// copy nb rows of `n` floats from src into the cache at row `pos0`
+extern "C" __global__ void store_kv(const float* src, float* cache, int n, int pos0, int total) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) cache[(size_t)pos0 * n + i] = src[i];
+}

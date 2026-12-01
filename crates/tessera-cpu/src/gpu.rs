@@ -21,4 +21,31 @@ pub trait Backend: Send + Sync {
     fn upload(&self, bytes: &[u8]) -> Result<usize, String>;
     /// out[b * rows + r] = W[r] . x[b * cols ..], for `nb` activation vectors laid out one after another in `x`.
     fn matmul(&self, w: DevMat, ty: GgmlType, rows: usize, cols: usize, x: &[f32], nb: usize, out: &mut [f32]) -> Result<(), String>;
+    /// The device-side operations for running whole layers on the GPU, if this backend has them.
+    fn graph(&self) -> Option<&dyn Graph> {
+        None
+    }
+}
+
+/// A float buffer in GPU memory (device address; add byte offsets for sub-ranges).
+pub type DevF = u64;
+
+/// Operations on GPU-resident activations: a forward pass queues them all and waits once, at `read`.
+pub trait Graph {
+    fn alloc(&self, n: usize) -> Result<DevF, String>;
+    fn write(&self, d: DevF, x: &[f32]) -> Result<(), String>;
+    /// Waits for all queued work, then copies.
+    fn read(&self, d: DevF, out: &mut [f32]) -> Result<(), String>;
+    /// y[b * rows + r] = W[r] . x[b * cols ..]
+    fn matmul(&self, w: DevMat, ty: GgmlType, rows: usize, cols: usize, x: DevF, y: DevF, nb: usize) -> Result<(), String>;
+    /// `rows` rows of `n`: out = x / rms(x) * w (in place allowed)
+    fn rms_norm(&self, x: DevF, w: DevF, out: DevF, n: usize, rows: usize, eps: f32) -> Result<(), String>;
+    #[allow(clippy::too_many_arguments)]
+    fn rope(&self, x: DevF, nb: usize, heads: usize, hd: usize, n_dims: usize, pos0: usize, pscale: f32, base: f32, ff: Option<DevF>, neox: bool) -> Result<(), String>;
+    #[allow(clippy::too_many_arguments)]
+    fn attention(&self, q: DevF, kc: DevF, vc: DevF, out: DevF, scratch: DevF, nb: usize, n_head: usize, group: usize, hd: usize, kv_dim: usize, pos0: usize, window: usize, scale: f32, n_ctx: usize) -> Result<(), String>;
+    fn add(&self, x: DevF, y: DevF, n: usize) -> Result<(), String>;
+    fn add_bias(&self, x: DevF, bias: DevF, n: usize, total: usize) -> Result<(), String>;
+    fn glu(&self, g: DevF, u: DevF, n: usize, gelu: bool) -> Result<(), String>;
+    fn store_kv(&self, src: DevF, cache: DevF, n: usize, pos0: usize, total: usize) -> Result<(), String>;
 }

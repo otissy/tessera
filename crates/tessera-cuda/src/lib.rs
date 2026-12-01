@@ -4,7 +4,7 @@
 
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::Mutex;
-use tessera_cpu::gpu::{Backend, DevMat};
+use tessera_cpu::gpu::{Backend, DevF, DevMat, Graph};
 use tessera_gguf::GgmlType;
 
 type CuResult = i32;
@@ -109,6 +109,7 @@ pub struct Cuda {
     api: Api,
     ctx: CuContext,
     funcs: Vec<(GgmlType, CuFunction)>,
+    ops: Vec<(&'static str, CuFunction)>,
     name: String,
     total: usize,
     bufs: Mutex<Vec<(CuDevPtr, usize)>>,
@@ -178,10 +179,20 @@ impl Cuda {
                 check(&api, (api.cuModuleGetFunction)(&mut f, module, kn.as_ptr()), k)?;
                 funcs.push((*ty, f));
             }
+            // whole-layer kernels: optional, older PTX may not have them
+            let mut ops = Vec::new();
+            for k in ["rms_norm", "rope", "attention", "add", "add_bias", "glu", "store_kv"] {
+                let mut f = std::ptr::null_mut();
+                let kn = std::ffi::CString::new(k).unwrap();
+                if (api.cuModuleGetFunction)(&mut f, module, kn.as_ptr()) == 0 {
+                    ops.push((k, f));
+                }
+            }
             Ok(Cuda {
                 api,
                 ctx,
                 funcs,
+                ops,
                 name,
                 total,
                 bufs: Mutex::new(Vec::new()),
@@ -211,7 +222,120 @@ fn check(api: &Api, r: CuResult, what: &str) -> Result<(), String> {
     Err(format!("CUDA {what}: {name}"))
 }
 
+/// Kernel arguments: each value is copied into a slot and passed by address, as cuLaunchKernel wants.
+struct Args {
+    slots: Vec<[u8; 8]>,
+}
+
+impl Args {
+    fn new() -> Args {
+        Args { slots: Vec::with_capacity(16) }
+    }
+    fn p(mut self, v: u64) -> Args {
+        self.slots.push(v.to_le_bytes());
+        self
+    }
+    fn i(mut self, v: i32) -> Args {
+        let mut s = [0u8; 8];
+        s[..4].copy_from_slice(&v.to_le_bytes());
+        self.slots.push(s);
+        self
+    }
+    fn f(mut self, v: f32) -> Args {
+        let mut s = [0u8; 8];
+        s[..4].copy_from_slice(&v.to_le_bytes());
+        self.slots.push(s);
+        self
+    }
+}
+
+impl Cuda {
+    fn op(&self, name: &str) -> Result<CuFunction, String> {
+        self.ops.iter().find(|(n, _)| *n == name).map(|(_, f)| *f).ok_or_else(|| format!("this CUDA build has no {name} kernel"))
+    }
+
+    fn launch(&self, f: CuFunction, grid: (u32, u32), block: u32, mut a: Args) -> Result<(), String> {
+        let mut ptrs: Vec<*mut c_void> = a.slots.iter_mut().map(|s| s.as_mut_ptr() as *mut c_void).collect();
+        self.check(
+            unsafe { (self.api.cuLaunchKernel)(f, grid.0.max(1), grid.1.max(1), 1, block, 1, 1, 0, std::ptr::null_mut(), ptrs.as_mut_ptr(), std::ptr::null_mut()) },
+            "launching a kernel",
+        )
+    }
+
+    fn base(&self, w: DevMat) -> u64 {
+        self.bufs.lock().unwrap_or_else(|e| e.into_inner())[w.buf].0 + w.offset as u64
+    }
+}
+
+impl Graph for Cuda {
+    fn alloc(&self, n: usize) -> Result<DevF, String> {
+        self.current()?;
+        self.alloc(n * 4)
+    }
+
+    fn write(&self, d: DevF, x: &[f32]) -> Result<(), String> {
+        self.check(unsafe { (self.api.cuMemcpyHtoD_v2)(d, x.as_ptr() as *const c_void, x.len() * 4) }, "copying to the GPU")
+    }
+
+    fn read(&self, d: DevF, out: &mut [f32]) -> Result<(), String> {
+        self.check(unsafe { (self.api.cuMemcpyDtoH_v2)(out.as_mut_ptr() as *mut c_void, d, out.len() * 4) }, "copying from the GPU")
+    }
+
+    fn matmul(&self, w: DevMat, ty: GgmlType, rows: usize, cols: usize, x: DevF, y: DevF, nb: usize) -> Result<(), String> {
+        let f = self.funcs.iter().find(|(t, _)| *t == ty).map(|(_, f)| *f).ok_or_else(|| format!("no CUDA kernel for {ty}"))?;
+        const WARPS: u32 = 4;
+        self.launch(f, ((rows as u32).div_ceil(WARPS), nb as u32), 32 * WARPS, Args::new().p(self.base(w)).p(x).p(y).i(rows as i32).i(cols as i32))
+    }
+
+    fn rms_norm(&self, x: DevF, w: DevF, out: DevF, n: usize, rows: usize, eps: f32) -> Result<(), String> {
+        self.launch(self.op("rms_norm")?, (rows as u32, 1), 256, Args::new().p(x).p(w).p(out).i(n as i32).f(eps))
+    }
+
+    fn rope(&self, x: DevF, nb: usize, heads: usize, hd: usize, n_dims: usize, pos0: usize, pscale: f32, base: f32, ff: Option<DevF>, neox: bool) -> Result<(), String> {
+        let a = Args::new().p(x).i(heads as i32).i(hd as i32).i(n_dims as i32).i(pos0 as i32).f(pscale).f(base).p(ff.unwrap_or(0)).i(neox as i32);
+        self.launch(self.op("rope")?, (heads as u32, nb as u32), (n_dims as u32 / 2).max(1), a)
+    }
+
+    fn attention(&self, q: DevF, kc: DevF, vc: DevF, out: DevF, scratch: DevF, nb: usize, n_head: usize, group: usize, hd: usize, kv_dim: usize, pos0: usize, window: usize, scale: f32, n_ctx: usize) -> Result<(), String> {
+        let a = Args::new()
+            .p(q)
+            .p(kc)
+            .p(vc)
+            .p(out)
+            .p(scratch)
+            .i(n_head as i32)
+            .i(group as i32)
+            .i(hd as i32)
+            .i(kv_dim as i32)
+            .i(pos0 as i32)
+            .i(window as i32)
+            .f(scale)
+            .i(n_ctx as i32);
+        self.launch(self.op("attention")?, (n_head as u32, nb as u32), 128, a)
+    }
+
+    fn add(&self, x: DevF, y: DevF, n: usize) -> Result<(), String> {
+        self.launch(self.op("add")?, ((n as u32).div_ceil(256), 1), 256, Args::new().p(x).p(y).i(n as i32))
+    }
+
+    fn add_bias(&self, x: DevF, bias: DevF, n: usize, total: usize) -> Result<(), String> {
+        self.launch(self.op("add_bias")?, ((total as u32).div_ceil(256), 1), 256, Args::new().p(x).p(bias).i(n as i32).i(total as i32))
+    }
+
+    fn glu(&self, g: DevF, u: DevF, n: usize, gelu: bool) -> Result<(), String> {
+        self.launch(self.op("glu")?, ((n as u32).div_ceil(256), 1), 256, Args::new().p(g).p(u).i(n as i32).i(gelu as i32))
+    }
+
+    fn store_kv(&self, src: DevF, cache: DevF, n: usize, pos0: usize, total: usize) -> Result<(), String> {
+        self.launch(self.op("store_kv")?, ((total as u32).div_ceil(256), 1), 256, Args::new().p(src).p(cache).i(n as i32).i(pos0 as i32).i(total as i32))
+    }
+}
+
 impl Backend for Cuda {
+    fn graph(&self) -> Option<&dyn Graph> {
+        (self.ops.len() == 7).then_some(self as &dyn Graph)
+    }
+
     fn name(&self) -> String {
         format!("CUDA: {} ({:.1} GB)", self.name, self.total as f64 / 1e9)
     }
