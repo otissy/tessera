@@ -417,16 +417,32 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-#define ROW_SETUP(TS, QK) \
-    const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5); \
-    const int lane = threadIdx.x & 31; \
-    if (row >= rows) return; \
-    const int nblk = cols / QK; \
-    const u8* r = w + (size_t)row * nblk * TS;
+__device__ __forceinline__ float act(float x, int gelu) {
+    return gelu ? 0.5f * x * (1.f + tanhf(0.7978846f * x * (1.f + 0.044715f * x * x))) : x / (1.f + __expf(-x));
+}
+
+// mvq_<type>: y = W x (one warp per row); mvq_glu_<type>: y = act(Wg x) * (Wu x), gate and up of one FFN in one pass
+// (the 8-bit activation is read once for both and the GLU needs no launch of its own).
+#define MVQ(name, TS, QK)                                                                                                  \
+    extern "C" __global__ void mvq_##name(const u8* w, const signed char* xq, const float* xd, float* y, int rows, int cols) { \
+        const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;                     \
+        if (row >= rows) return;                                                                                            \
+        const int nblk = cols / QK;                                                                                         \
+        const float s = dot_##name(w + (size_t)row * nblk * TS, xq, xd, nblk, lane);                                        \
+        if (lane == 0) y[row] = s;                                                                                          \
+    }                                                                                                                       \
+    extern "C" __global__ void mvq_glu_##name(const u8* wg, const u8* wu, const signed char* xq, const float* xd, float* y,  \
+                                              int rows, int cols, int gelu) {                                               \
+        const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;                     \
+        if (row >= rows) return;                                                                                            \
+        const int nblk = cols / QK;                                                                                         \
+        const float g = dot_##name(wg + (size_t)row * nblk * TS, xq, xd, nblk, lane);                                       \
+        const float u = dot_##name(wu + (size_t)row * nblk * TS, xq, xd, nblk, lane);                                       \
+        if (lane == 0) y[row] = act(g, gelu) * u;                                                                           \
+    }
 
 // Q8_0: 8 lanes per block (4 values each), 4 blocks per warp step
-extern "C" __global__ void mvq_q8_0(const u8* w, const signed char* xq, const float* xd, float* y, int rows, int cols) {
-    ROW_SETUP(34, 32)
+__device__ __forceinline__ float dot_q8_0(const u8* r, const signed char* xq, const float* xd, int nblk, int lane) {
     float s = 0.f;
     const int sub = lane & 7;
     for (int i = lane >> 3; i < nblk; i += 4) {
@@ -435,13 +451,12 @@ extern "C" __global__ void mvq_q8_0(const u8* w, const signed char* xq, const fl
         int a = ld32(xq + i * 32 + 4 * sub);
         s += h2f(b, 0) * xd[i] * (float)__dp4a(q, a, 0);
     }
-    s = warp_sum(s);
-    if (lane == 0) y[row] = s;
+    return warp_sum(s);
 }
+MVQ(q8_0, 34, 32)
 
 // Q4_0: 4 lanes per block (4 bytes = 8 nibbles each), 8 blocks per warp step
-extern "C" __global__ void mvq_q4_0(const u8* w, const signed char* xq, const float* xd, float* y, int rows, int cols) {
-    ROW_SETUP(18, 32)
+__device__ __forceinline__ float dot_q4_0(const u8* r, const signed char* xq, const float* xd, int nblk, int lane) {
     float s = 0.f;
     const int sub = lane & 3;
     for (int i = lane >> 2; i < nblk; i += 8) {
@@ -453,13 +468,12 @@ extern "C" __global__ void mvq_q4_0(const u8* w, const signed char* xq, const fl
         int sa = __dp4a(0x01010101, a0, __dp4a(0x01010101, a1, 0));
         s += h2f(b, 0) * xd[i] * (float)(dot - 8 * sa);
     }
-    s = warp_sum(s);
-    if (lane == 0) y[row] = s;
+    return warp_sum(s);
 }
+MVQ(q4_0, 18, 32)
 
 // Q4_K: one superblock per warp step, each lane one 4-byte word of the 128 quant bytes
-extern "C" __global__ void mvq_q4_k(const u8* w, const signed char* xq, const float* xd, float* y, int rows, int cols) {
-    ROW_SETUP(144, 256)
+__device__ __forceinline__ float dot_q4_k(const u8* r, const signed char* xq, const float* xd, int nblk, int lane) {
     float s = 0.f;
     const int g = lane >> 3, p = 4 * (lane & 7);  // 64-value group, position inside 32
     for (int i = 0; i < nblk; ++i) {
@@ -476,13 +490,12 @@ extern "C" __global__ void mvq_q4_k(const u8* w, const signed char* xq, const fl
         s += d * (sc0 * d0 * (float)__dp4a(lo, a0, 0) + sc1 * d1 * (float)__dp4a(hi, a1, 0))
            - dmin * (m0 * d0 * (float)__dp4a(0x01010101, a0, 0) + m1 * d1 * (float)__dp4a(0x01010101, a1, 0));
     }
-    s = warp_sum(s);
-    if (lane == 0) y[row] = s;
+    return warp_sum(s);
 }
+MVQ(q4_k, 144, 256)
 
 // Q6_K: one superblock per warp step; lanes 0-15 the first 128 values, 16-31 the second
-extern "C" __global__ void mvq_q6_k(const u8* w, const signed char* xq, const float* xd, float* y, int rows, int cols) {
-    ROW_SETUP(210, 256)
+__device__ __forceinline__ float dot_q6_k(const u8* r, const signed char* xq, const float* xd, int nblk, int lane) {
     float s = 0.f;
     const int n = lane >> 4, k = lane & 15;
     const int second = k >= 8;              // ql bytes 32..63 of this half
@@ -503,9 +516,9 @@ extern "C" __global__ void mvq_q6_k(const u8* w, const signed char* xq, const fl
         int t1 = __dp4a(u1, a1, 0) - 32 * __dp4a(0x01010101, a1, 0);
         s += h2f(b, 208) * (s0 * xd[e0 >> 5] * (float)t0 + s1 * xd[e1 >> 5] * (float)t1);
     }
-    s = warp_sum(s);
-    if (lane == 0) y[row] = s;
+    return warp_sum(s);
 }
+MVQ(q6_k, 210, 256)
 
 // attention, faster layout: 4 warps per (head, token); each warp scores keys t = warp, warp+4, ... with its 32 lanes
 // splitting the head's dimensions (reads of a key row line up), softmax over the block, then threads take output
@@ -717,5 +730,86 @@ extern "C" __global__ void flash_combine(const float* part, float* out, int rows
         float a = 0.f;
         for (int s = 0; s < n_split; ++s) a += p[s * stride + d] * __expf(p[s * stride + hm] - mx);
         out[(size_t)row * hd + d] = a * inv;
+    }
+}
+
+// ---- fused layer steps (fewer launches per token) ----
+
+// x += y (the residual), then out = x / rms(x) * w; one block (256 threads) per row
+extern "C" __global__ void add_rms_norm(float* x, const float* y, const float* w, float* out, int n, float eps) {
+    float* xr = x + (size_t)blockIdx.x * n;
+    const float* yr = y + (size_t)blockIdx.x * n;
+    float* o = out + (size_t)blockIdx.x * n;
+    __shared__ float red[256];
+    float s = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = xr[i] + yr[i];
+        xr[i] = v;
+        s += v * v;
+    }
+    red[threadIdx.x] = s;
+    __syncthreads();
+    for (int k = blockDim.x / 2; k > 0; k >>= 1) {
+        if (threadIdx.x < k) red[threadIdx.x] += red[threadIdx.x + k];
+        __syncthreads();
+    }
+    const float scale = rsqrtf(red[0] / n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) o[i] = xr[i] * scale * w[i];
+}
+
+// Everything between the q/k/v products and attention, for nb tokens: biases (optional), RMS norm per head of q and k
+// (optional), rope on q and k (n_dims 0: none), then k and v into the caches at the token's position. One block
+// (128 threads) per (head slot, token): slots below n_head are query heads, the others key/value heads. hd <= 256.
+extern "C" __global__ void qkv_post(float* q, const float* k, const float* v, float* kc, float* vc, const float* bq,
+                                    const float* bk, const float* bv, const float* qn, const float* kn, int n_head, int n_kv,
+                                    int hd, int n_dims, int pos0, const int* pp, float pscale, float base, const float* ff,
+                                    int neox, float mscale, float eps) {
+    const int slot = blockIdx.x, b = blockIdx.y, t = threadIdx.x, bd = blockDim.x;
+    const int pos = (pp ? *pp : pos0) + b;
+    const bool isq = slot < n_head;
+    const int h = isq ? slot : slot - n_head;
+    const float* src = isq ? q + ((size_t)b * n_head + h) * hd : k + ((size_t)b * n_kv + h) * hd;
+    const float* bias = isq ? bq : bk;
+    const float* nw = isq ? qn : kn;
+    __shared__ float buf[256];
+    __shared__ float red[128];
+    for (int d = t; d < hd; d += bd) buf[d] = src[d] + (bias ? bias[h * hd + d] : 0.f);
+    __syncthreads();
+    if (nw) {
+        float s = 0.f;
+        for (int d = t; d < hd; d += bd) s += buf[d] * buf[d];
+        red[t] = s;
+        __syncthreads();
+        for (int k2 = bd / 2; k2 > 0; k2 >>= 1) {
+            if (t < k2) red[t] += red[t + k2];
+            __syncthreads();
+        }
+        const float sc = rsqrtf(red[0] / hd + eps);
+        for (int d = t; d < hd; d += bd) buf[d] *= sc * nw[d];
+        __syncthreads();
+    }
+    for (int i = t; i < n_dims / 2; i += bd) {
+        float theta = pos * pscale * powf(base, -(2.f * i) / n_dims);
+        if (ff) theta /= ff[i];
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        sn *= mscale;
+        cs *= mscale;
+        const int a = neox ? i : 2 * i, c = neox ? i + n_dims / 2 : 2 * i + 1;
+        const float x0 = buf[a], x1 = buf[c];
+        buf[a] = x0 * cs - x1 * sn;
+        buf[c] = x0 * sn + x1 * cs;
+    }
+    __syncthreads();
+    if (isq) {
+        float* dst = q + ((size_t)b * n_head + h) * hd;
+        for (int d = t; d < hd; d += bd) dst[d] = buf[d];
+    } else {
+        const size_t row = (size_t)pos * n_kv * hd + (size_t)h * hd;
+        const float* vs = v + ((size_t)b * n_kv + h) * hd;
+        for (int d = t; d < hd; d += bd) {
+            kc[row + d] = buf[d];
+            vc[row + d] = vs[d] + (bv ? bv[h * hd + d] : 0.f);
+        }
     }
 }

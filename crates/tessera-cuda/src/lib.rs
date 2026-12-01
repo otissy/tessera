@@ -5,7 +5,7 @@
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
-use tessera_cpu::gpu::{Backend, DevF, DevMat, Graph};
+use tessera_cpu::gpu::{Backend, DevF, DevMat, Graph, QkvPost};
 use tessera_gguf::GgmlType;
 
 type CuResult = i32;
@@ -157,6 +157,11 @@ pub struct Cuda {
     fast: Vec<(GgmlType, CuFunction)>,
     /// single-token kernels on 8-bit activations with dp4a, plus the activation quantiser
     dp4a: Vec<(GgmlType, CuFunction)>,
+    /// the same with gate, up and the GLU in one pass
+    dp4a_glu: Vec<(GgmlType, CuFunction)>,
+    /// (activation, length) the 8-bit scratch holds now: q/k/v and gate/up read the same input, quantise it once.
+    /// Cleared by every other launch and every copy to the GPU.
+    q8_src: Mutex<Option<(u64, usize)>>,
     quantize: Option<CuFunction>,
     /// device scratch for the 8-bit activation (capacity in values)
     q8: Mutex<(u64, u64, usize)>,
@@ -263,10 +268,14 @@ impl Cuda {
             };
             let quantize = get("quantize_q8").filter(|_| std::env::var_os("TESSERA_CUDA_NO_DP4A").is_none());
             let mut dp4a = Vec::new();
+            let mut dp4a_glu = Vec::new();
             if quantize.is_some() {
-                for (ty, k) in [(GgmlType::Q8_0, "mvq_q8_0"), (GgmlType::Q4_0, "mvq_q4_0"), (GgmlType::Q4K, "mvq_q4_k"), (GgmlType::Q6K, "mvq_q6_k")] {
-                    if let Some(f) = get(k) {
+                for (ty, k) in [(GgmlType::Q8_0, "q8_0"), (GgmlType::Q4_0, "q4_0"), (GgmlType::Q4K, "q4_k"), (GgmlType::Q6K, "q6_k")] {
+                    if let Some(f) = get(&format!("mvq_{k}")) {
                         dp4a.push((ty, f));
+                    }
+                    if let Some(f) = get(&format!("mvq_glu_{k}")).filter(|_| std::env::var_os("TESSERA_CUDA_NO_FUSE").is_none()) {
+                        dp4a_glu.push((ty, f));
                     }
                 }
             }
@@ -294,7 +303,7 @@ impl Cuda {
             let mut ops = Vec::new();
             for k in [
                 "rms_norm", "rope", "attention", "add", "add_bias", "glu", "store_kv", "attention2", "rope_x", "store_kv_x", "attention2_x", "flash_attn_64",
-                "flash_attn_128", "flash_attn_256", "flash_combine",
+                "flash_attn_128", "flash_attn_256", "flash_combine", "add_rms_norm", "qkv_post",
             ] {
                 let mut f = std::ptr::null_mut();
                 let kn = std::ffi::CString::new(k).unwrap();
@@ -322,6 +331,9 @@ impl Cuda {
             };
             kind(&fast, "fast ", &mut names);
             kind(&dp4a, "dp4a ", &mut names);
+            for (ty, f) in &dp4a_glu {
+                names.push((*f, format!("dp4a gate+up+glu {ty}")));
+            }
             kind(&deq, "unpack ", &mut names);
             for (f, n) in [(quantize, "quantize_q8"), (to_f16, "to_f16"), (gemm, "gemm_f16 (tensor cores)")] {
                 if let Some(f) = f {
@@ -359,6 +371,8 @@ impl Cuda {
                 funcs,
                 fast,
                 dp4a,
+                dp4a_glu,
+                q8_src: Mutex::new(None),
                 quantize,
                 q8: Mutex::new((q8x, q8d, Q8_CAP)),
                 deq,
@@ -431,7 +445,13 @@ impl Cuda {
         self.ops.iter().find(|(n, _)| *n == name).map(|(_, f)| *f).ok_or_else(|| format!("this CUDA build has no {name} kernel"))
     }
 
-    fn launch(&self, f: CuFunction, grid: (u32, u32), block: u32, mut a: Args) -> Result<(), String> {
+    fn launch(&self, f: CuFunction, grid: (u32, u32), block: u32, a: Args) -> Result<(), String> {
+        *self.q8_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.launch_keep(f, grid, block, a)
+    }
+
+    /// `launch` that keeps the 8-bit copy of the activation valid (for kernels that only read it).
+    fn launch_keep(&self, f: CuFunction, grid: (u32, u32), block: u32, mut a: Args) -> Result<(), String> {
         let mut ptrs: Vec<*mut c_void> = a.slots.iter_mut().map(|s| s.as_mut_ptr() as *mut c_void).collect();
         let mut prof = self.prof.as_ref().map(|p| p.lock().unwrap_or_else(|e| e.into_inner()));
         if let Some(p) = &prof {
@@ -509,8 +529,9 @@ impl Cuda {
                     self.moved.fetch_add(1, Ordering::Relaxed);
                 }
                 let (xq, xd) = (sc.0, sc.1);
-                self.launch(q, ((cols as u32 / 32).div_ceil(WARPS), 1), 32 * WARPS, Args::new().p(x).p(xq).p(xd).i(cols as i32))?;
-                return self.launch(f, (gx, 1), 32 * WARPS, Args::new().p(self.base(w)).p(xq).p(xd).p(y).i(rows as i32).i(cols as i32));
+                drop(sc);
+                self.quantize_once(q, x, cols, xq, xd)?;
+                return self.launch_keep(f, (gx, 1), 32 * WARPS, Args::new().p(self.base(w)).p(xq).p(xd).p(y).i(rows as i32).i(cols as i32));
             }
         }
         // one token: the lane-interleaved kernel reads memory in step (faster); batches: decode once, 8 tokens a pass
@@ -539,6 +560,17 @@ impl Cuda {
         self.replayable.store(false, Ordering::Relaxed);
     }
 
+    /// Quantise x to the 8-bit scratch unless it already holds it.
+    fn quantize_once(&self, q: CuFunction, x: u64, cols: usize, xq: u64, xd: u64) -> Result<(), String> {
+        if *self.q8_src.lock().unwrap_or_else(|e| e.into_inner()) == Some((x, cols)) {
+            return Ok(());
+        }
+        const WARPS: u32 = 4;
+        self.launch(q, ((cols as u32 / 32).div_ceil(WARPS), 1), 32 * WARPS, Args::new().p(x).p(xq).p(xd).i(cols as i32))?;
+        *self.q8_src.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, cols));
+        Ok(())
+    }
+
     fn sync(&self) -> Result<(), String> {
         self.check(unsafe { (self.api.cuStreamSynchronize)(self.stream) }, "cuStreamSynchronize")
     }
@@ -555,6 +587,7 @@ impl Graph for Cuda {
     }
 
     fn write(&self, d: DevF, x: &[f32]) -> Result<(), String> {
+        *self.q8_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.check(unsafe { (self.api.cuMemcpyHtoD_v2)(d, x.as_ptr() as *const c_void, x.len() * 4) }, "copying to the GPU")
     }
 
@@ -658,6 +691,64 @@ impl Graph for Cuda {
             }
         };
         self.launch(f, ((total as u32).div_ceil(256), 1), 256, a.i(total as i32))
+    }
+
+    fn add_rms_norm(&self, x: DevF, y: DevF, w: DevF, out: DevF, n: usize, rows: usize, eps: f32) -> Result<(), String> {
+        match self.op("add_rms_norm") {
+            Ok(f) => self.launch(f, (rows as u32, 1), 256, Args::new().p(x).p(y).p(w).p(out).i(n as i32).f(eps)),
+            Err(_) => {
+                self.add(x, y, n * rows)?;
+                self.rms_norm(x, w, out, n, rows, eps)
+            }
+        }
+    }
+
+    fn qkv_post(&self, p: &QkvPost) -> Result<bool, String> {
+        let Ok(f) = self.op("qkv_post") else { return Ok(false) };
+        if p.hd > 256 || std::env::var_os("TESSERA_CUDA_NO_FUSE").is_some() {
+            return Ok(false);
+        }
+        let a = Args::new()
+            .p(p.q)
+            .p(p.k)
+            .p(p.v)
+            .p(p.kc)
+            .p(p.vc)
+            .p(p.bq.unwrap_or(0))
+            .p(p.bk.unwrap_or(0))
+            .p(p.bv.unwrap_or(0))
+            .p(p.q_norm.unwrap_or(0))
+            .p(p.k_norm.unwrap_or(0))
+            .i(p.n_head as i32)
+            .i(p.n_kv as i32)
+            .i(p.hd as i32)
+            .i(p.n_dims as i32)
+            .i(p.pos0 as i32)
+            .p(self.pos_ptr(p.pos0))
+            .f(p.pscale)
+            .f(p.base)
+            .p(p.ff.unwrap_or(0))
+            .i(p.neox as i32)
+            .f(p.mscale)
+            .f(p.eps);
+        self.launch(f, ((p.n_head + p.n_kv) as u32, p.nb as u32), 128, a)?;
+        Ok(true)
+    }
+
+    fn matmul_glu(&self, gate: (DevMat, GgmlType), up: (DevMat, GgmlType), rows: usize, cols: usize, x: DevF, y: DevF, nb: usize, gelu: bool) -> Result<bool, String> {
+        if nb != 1 || gate.1 != up.1 || cols % 32 != 0 {
+            return Ok(false);
+        }
+        let (Some(q), Some(f)) = (self.quantize, self.dp4a_glu.iter().find(|(t, _)| *t == gate.1).map(|(_, f)| *f)) else { return Ok(false) };
+        let sc = *self.q8.lock().unwrap_or_else(|e| e.into_inner());
+        if sc.2 < cols {
+            return Ok(false);
+        }
+        self.quantize_once(q, x, cols, sc.0, sc.1)?;
+        const WARPS: u32 = 4;
+        let a = Args::new().p(self.base(gate.0)).p(self.base(up.0)).p(sc.0).p(sc.1).p(y).i(rows as i32).i(cols as i32).i(gelu as i32);
+        self.launch(f, ((rows as u32).div_ceil(WARPS), 1), 32 * WARPS, a)?;
+        Ok(true)
     }
 
     fn set_pos(&self, pos: usize) -> Result<(), String> {
@@ -803,6 +894,7 @@ impl Backend for Cuda {
             s.y = self.alloc(yb)?;
             s.y_cap = yb;
         }
+        *self.q8_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.check(unsafe { (self.api.cuMemcpyHtoD_v2)(s.x, x.as_ptr() as *const c_void, xb) }, "copying activations")?;
         self.launch_matmul(w, ty, rows, cols, s.x, s.y, nb)?;
         self.sync()?;

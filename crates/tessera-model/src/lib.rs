@@ -8,7 +8,7 @@ pub mod sample;
 
 use std::path::Path;
 use std::sync::Arc;
-use tessera_cpu::gpu::{Backend, DevF, DevMat};
+use tessera_cpu::gpu::{Backend, DevF, DevMat, QkvPost};
 use tessera_cpu::ops::{self, QMatrix};
 use tessera_cpu::pool::SharedMut;
 use tessera_cpu::qdot::Act;
@@ -758,52 +758,96 @@ impl<'m> Session<'m> {
         let group = hp.n_head / hp.n_head_kv;
         let neox = m.arch.neox();
         let mm = |t: TRef, x: DevF, y: DevF| gr.matmul(t.dev.expect("on the GPU"), t.ty, t.rows, t.cols, x, y, nb);
+        // the residual add that ends a layer is done together with the next norm
+        let mut pending_add = false;
         for (l, (layer, gl)) in m.layers.iter().zip(&gm.layers).enumerate() {
             let Ffn::Dense { gate, up, down } = &layer.ffn else { return Err("MoE layers don't run fully on the GPU yet".into()) };
-            gr.rms_norm(s.x, gl.attn_norm, s.xn, ne, nb, eps)?;
+            if pending_add {
+                gr.add_rms_norm(s.x, s.o, gl.attn_norm, s.xn, ne, nb, eps)?;
+            } else {
+                gr.rms_norm(s.x, gl.attn_norm, s.xn, ne, nb, eps)?;
+            }
             mm(layer.wq, s.xn, s.q)?;
             mm(layer.wk, s.xn, s.k)?;
             mm(layer.wv, s.xn, s.v)?;
-            if let Some(b) = gl.bq {
-                gr.add_bias(s.q, b, q_dim, nb * q_dim)?;
-            }
-            if let Some(b) = gl.bk {
-                gr.add_bias(s.k, b, kv_dim, nb * kv_dim)?;
-            }
-            if let Some(b) = gl.bv {
-                gr.add_bias(s.v, b, kv_dim, nb * kv_dim)?;
-            }
-            if let Some(w) = gl.q_norm {
-                gr.rms_norm(s.q, w, s.q, hd, nb * hp.n_head, eps)?;
-            }
-            if let Some(w) = gl.k_norm {
-                gr.rms_norm(s.k, w, s.k, hd, nb * hp.n_head_kv, eps)?;
-            }
             let (base, pscale) = if layer.swa { (hp.rope_base_swa, 1.0) } else { (hp.rope_base, hp.rope_pos_scale) };
-            gr.rope(s.q, nb, hp.n_head, hd, hp.rope_dims, pos0, pscale, base, gm.rope_freqs, neox, hp.rope_mscale)?;
-            gr.rope(s.k, nb, hp.n_head_kv, hd, hp.rope_dims, pos0, pscale, base, gm.rope_freqs, neox, hp.rope_mscale)?;
-            gr.store_kv(s.k, s.kc[l], kv_dim, pos0, nb * kv_dim)?;
-            gr.store_kv(s.v, s.vc[l], kv_dim, pos0, nb * kv_dim)?;
+            let post = QkvPost {
+                q: s.q,
+                k: s.k,
+                v: s.v,
+                kc: s.kc[l],
+                vc: s.vc[l],
+                bq: gl.bq,
+                bk: gl.bk,
+                bv: gl.bv,
+                q_norm: gl.q_norm,
+                k_norm: gl.k_norm,
+                nb,
+                n_head: hp.n_head,
+                n_kv: hp.n_head_kv,
+                hd,
+                n_dims: if layer.rope { hp.rope_dims } else { 0 },
+                pos0,
+                pscale,
+                base,
+                ff: gm.rope_freqs,
+                neox,
+                mscale: hp.rope_mscale,
+                eps,
+            };
+            if !gr.qkv_post(&post)? {
+                if let Some(b) = gl.bq {
+                    gr.add_bias(s.q, b, q_dim, nb * q_dim)?;
+                }
+                if let Some(b) = gl.bk {
+                    gr.add_bias(s.k, b, kv_dim, nb * kv_dim)?;
+                }
+                if let Some(b) = gl.bv {
+                    gr.add_bias(s.v, b, kv_dim, nb * kv_dim)?;
+                }
+                if let Some(w) = gl.q_norm {
+                    gr.rms_norm(s.q, w, s.q, hd, nb * hp.n_head, eps)?;
+                }
+                if let Some(w) = gl.k_norm {
+                    gr.rms_norm(s.k, w, s.k, hd, nb * hp.n_head_kv, eps)?;
+                }
+                if layer.rope {
+                    gr.rope(s.q, nb, hp.n_head, hd, hp.rope_dims, pos0, pscale, base, gm.rope_freqs, neox, hp.rope_mscale)?;
+                    gr.rope(s.k, nb, hp.n_head_kv, hd, hp.rope_dims, pos0, pscale, base, gm.rope_freqs, neox, hp.rope_mscale)?;
+                }
+                gr.store_kv(s.k, s.kc[l], kv_dim, pos0, nb * kv_dim)?;
+                gr.store_kv(s.v, s.vc[l], kv_dim, pos0, nb * kv_dim)?;
+            }
             let window = if layer.swa { hp.window.unwrap_or(0) } else { 0 };
             gr.attention(s.q, s.kc[l], s.vc[l], s.att, s.scratch, nb, hp.n_head, group, hd, kv_dim, pos0, window, m.attn_scale, self.n_ctx)?;
             mm(layer.wo, s.att, s.o)?;
             if let Some(w) = gl.attn_post {
                 gr.rms_norm(s.o, w, s.o, ne, nb, eps)?;
             }
-            gr.add(s.x, s.o, nb * ne)?;
-            gr.rms_norm(s.x, gl.ffn_norm, s.xn, ne, nb, eps)?;
-            mm(*gate, s.xn, s.g)?;
-            mm(*up, s.xn, s.u)?;
-            gr.glu(s.g, s.u, nb * gate.rows, m.gelu)?;
+            gr.add_rms_norm(s.x, s.o, gl.ffn_norm, s.xn, ne, nb, eps)?;
+            let dev = |t: &TRef| (t.dev.expect("on the GPU"), t.ty);
+            if !gr.matmul_glu(dev(gate), dev(up), gate.rows, gate.cols, s.xn, s.g, nb, m.gelu)? {
+                mm(*gate, s.xn, s.g)?;
+                mm(*up, s.xn, s.u)?;
+                gr.glu(s.g, s.u, nb * gate.rows, m.gelu)?;
+            }
             mm(*down, s.g, s.o)?;
             if let Some(w) = gl.ffn_post {
                 gr.rms_norm(s.o, w, s.o, ne, nb, eps)?;
             }
+            pending_add = true;
+        }
+        if pending_add && (partial || nb > 1) {
             gr.add(s.x, s.o, nb * ne)?;
+            pending_add = false;
         }
         if !partial {
             let last = s.x + ((nb - 1) * ne * 4) as u64;
-            gr.rms_norm(last, gm.output_norm, s.xn, ne, 1, eps)?;
+            if pending_add {
+                gr.add_rms_norm(last, s.o, gm.output_norm, s.xn, ne, 1, eps)?;
+            } else {
+                gr.rms_norm(last, gm.output_norm, s.xn, ne, 1, eps)?;
+            }
             gr.matmul(m.output.dev.expect("on the GPU"), m.output.ty, m.output.rows, m.output.cols, s.xn, s.logits, 1)?;
         }
         Ok(())

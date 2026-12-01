@@ -34,6 +34,35 @@ pub trait Backend: Send + Sync {
 /// A float buffer in GPU memory (device address; add byte offsets for sub-ranges).
 pub type DevF = u64;
 
+/// Everything between the q/k/v products and attention for `nb` tokens, as one step (see `Graph::qkv_post`).
+#[derive(Clone, Copy, Debug)]
+pub struct QkvPost {
+    pub q: DevF,
+    pub k: DevF,
+    pub v: DevF,
+    pub kc: DevF,
+    pub vc: DevF,
+    pub bq: Option<DevF>,
+    pub bk: Option<DevF>,
+    pub bv: Option<DevF>,
+    /// RMS norm weights (head_dim values) applied per head
+    pub q_norm: Option<DevF>,
+    pub k_norm: Option<DevF>,
+    pub nb: usize,
+    pub n_head: usize,
+    pub n_kv: usize,
+    pub hd: usize,
+    /// rotated values per head; 0 = no rope on this layer
+    pub n_dims: usize,
+    pub pos0: usize,
+    pub pscale: f32,
+    pub base: f32,
+    pub ff: Option<DevF>,
+    pub neox: bool,
+    pub mscale: f32,
+    pub eps: f32,
+}
+
 /// Operations on GPU-resident activations: a forward pass queues them all and waits once, at `read`.
 pub trait Graph {
     fn alloc(&self, n: usize) -> Result<DevF, String>;
@@ -53,6 +82,21 @@ pub trait Graph {
     fn add_bias(&self, x: DevF, bias: DevF, n: usize, total: usize) -> Result<(), String>;
     fn glu(&self, g: DevF, u: DevF, n: usize, gelu: bool) -> Result<(), String>;
     fn store_kv(&self, src: DevF, cache: DevF, n: usize, pos0: usize, total: usize) -> Result<(), String>;
+    /// x += y, then out = rms_norm(x) * w (`rows` rows of `n`).
+    #[allow(clippy::too_many_arguments)]
+    fn add_rms_norm(&self, x: DevF, y: DevF, w: DevF, out: DevF, n: usize, rows: usize, eps: f32) -> Result<(), String> {
+        self.add(x, y, n * rows)?;
+        self.rms_norm(x, w, out, n, rows, eps)
+    }
+    /// Biases, per-head q/k norms, rope and the KV-cache stores in one step. False: not supported, do them one by one.
+    fn qkv_post(&self, _p: &QkvPost) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// y = act(Wg x) * (Wu x) in one pass. False: not supported for these formats / this batch, do it in steps.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_glu(&self, _gate: (DevMat, GgmlType), _up: (DevMat, GgmlType), _rows: usize, _cols: usize, _x: DevF, _y: DevF, _nb: usize, _gelu: bool) -> Result<bool, String> {
+        Ok(false)
+    }
     /// The position the next forward pass starts at, for backends that read it from GPU memory (so a recorded
     /// pass can be replayed for the next token). The `pos0` given to rope / attention / store_kv must equal it.
     fn set_pos(&self, _pos: usize) -> Result<(), String> {
