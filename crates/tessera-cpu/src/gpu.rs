@@ -140,6 +140,10 @@ pub trait Graph {
     fn add(&self, x: DevF, y: DevF, n: usize) -> Result<(), String>;
     fn add_bias(&self, x: DevF, bias: DevF, n: usize, total: usize) -> Result<(), String>;
     fn glu(&self, g: DevF, u: DevF, n: usize, gelu: bool) -> Result<(), String>;
+    /// Start the queued work now (drivers may hold launches back until a wait); no wait.
+    fn flush(&self) -> Result<(), String> {
+        Ok(())
+    }
     fn store_kv(&self, src: DevF, cache: DevF, n: usize, pos0: usize, total: usize) -> Result<(), String>;
     /// x += y, then out = rms_norm(x) * w (`rows` rows of `n`).
     #[allow(clippy::too_many_arguments)]

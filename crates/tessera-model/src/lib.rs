@@ -886,6 +886,8 @@ struct GpuSession {
     o: DevF,
     g: DevF,
     u: DevF,
+    /// values per token in g and u
+    ff: usize,
     scratch: DevF,
     logits: DevF,
     /// mixture-of-experts scratch (see `MoePass`), when the GPU layers have experts
@@ -946,7 +948,13 @@ impl<'m> Session<'m> {
         let cap = (256usize << 20) / (4 * hp.n_head * n_ctx.max(1));
         let (mut cap, ne, hd) = (cap.clamp(16, 512), hp.n_embd, hp.head_dim);
         let n_gpu = m.full_gpu.as_ref().map_or(0, |g| g.layers.len());
-        let has_moe = m.layers[..n_gpu].iter().any(|l| matches!(l.ffn, Ffn::Moe { .. }));
+        // experts the GPU runs itself (layers that hand them to the CPU need no expert scratch and no small passes)
+        let has_moe = m.full_gpu.as_ref().is_some_and(|g| m.layers.iter().zip(&g.layers).any(|(l, gl)| matches!(l.ffn, Ffn::Moe { .. }) && !gl.cpu_ffn));
+        // gate/up width: the dense feed-forward, or a shared expert run on the GPU
+        let ff = m.layers.iter().fold(hp.n_ff, |a, l| match &l.ffn {
+            Ffn::Moe { shared: Some(sh), .. } => a.max(sh.gate.rows),
+            _ => a,
+        });
         // rows of one expert's gate/up
         let ff_e = m.layers.iter().find_map(|l| if let Ffn::Moe { gate, .. } = &l.ffn { Some(gate.rows / hp.n_expert.max(1)) } else { None }).unwrap_or(hp.n_ff);
         if has_moe {
@@ -973,9 +981,11 @@ impl<'m> Session<'m> {
         let mut vc = Vec::new();
         // an f16 cache holds two values per float slot
         let cache = if gr.kv_half(hd) { (n_ctx * kv_dim).div_ceil(2) } else { n_ctx * kv_dim };
-        for _ in 0..m.full_gpu.as_ref().map_or(0, |g| g.layers.len()) {
-            kc.push(gr.alloc(cache)?);
-            vc.push(gr.alloc(cache)?);
+        for l in &m.layers[..m.full_gpu.as_ref().map_or(0, |g| g.layers.len())] {
+            // delta-net layers keep a recurrent state instead of a KV cache
+            let n = if l.gdn.is_some() { 1 } else { cache };
+            kc.push(gr.alloc(n)?);
+            vc.push(gr.alloc(n)?);
         }
         // gated delta-net layers: conv history and state per GPU layer (cleared), scratch for one pass
         let gpu_layers = &m.layers[..n_gpu];
@@ -1021,8 +1031,9 @@ impl<'m> Session<'m> {
             v: gr.alloc(cap * kv_dim)?,
             att: gr.alloc(cap * q_dim)?,
             o: gr.alloc(cap * ne)?,
-            g: gr.alloc(cap * hp.n_ff)?,
-            u: gr.alloc(cap * hp.n_ff)?,
+            g: gr.alloc(cap * ff)?,
+            u: gr.alloc(cap * ff)?,
+            ff,
             scratch: gr.alloc(cap * hp.n_head * n_ctx)?,
             logits: gr.alloc(hp.n_vocab)?,
             moe,
@@ -1117,7 +1128,7 @@ impl<'m> Session<'m> {
             if record {
                 gr.begin()?;
             }
-            self.queue_gpu(nb, partial)?;
+            self.queue_gpu(nb, partial, &mut clock)?;
             if record {
                 gr.end(key)?;
             }
@@ -1138,7 +1149,7 @@ impl<'m> Session<'m> {
     }
 
     /// Queue the GPU layers (and the output, unless `partial`) for `nb` tokens whose embeddings are in `x`.
-    fn queue_gpu(&self, nb: usize, partial: bool) -> std::result::Result<(), String> {
+    fn queue_gpu(&self, nb: usize, partial: bool, clock: &mut profile::Clock) -> std::result::Result<(), String> {
         let m = self.m;
         let hp = &m.hp;
         let gr = m.gpu.as_ref().and_then(|g| g.graph()).ok_or("no GPU graph")?;
@@ -1149,6 +1160,7 @@ impl<'m> Session<'m> {
         let group = hp.n_head / hp.n_head_kv;
         let neox = m.arch.neox();
         let mm = |t: TRef, x: DevF, y: DevF| gr.matmul(t.dev.expect("on the GPU"), t.ty, t.rows, t.cols, x, y, nb);
+        let on_gpu3 = |sh: &Shared| [sh.gate, sh.up, sh.down].iter().all(|t| t.dev.is_some());
         // the residual add that ends a layer is done together with the next norm
         let mut pending_add = false;
         for (l, (layer, gl)) in m.layers.iter().zip(&gm.layers).enumerate() {
@@ -1274,13 +1286,40 @@ impl<'m> Session<'m> {
                 Ffn::Moe { router, gate, up, down, shared } if gl.cpu_ffn => {
                     // experts on the CPU: the normed activations come over (this waits for the GPU), the experts'
                     // sum goes back
+                    clock.lap("gpu: queue");
                     let mut xh = vec![0f32; nb * ne];
                     gr.read(s.xn, &mut xh)?;
+                    clock.lap("hand-off: wait for the GPU");
+                    // a shared expert in GPU memory runs there while the CPU does the routed experts
+                    let sh_gpu = shared.as_deref().filter(|sh| on_gpu3(sh) && sh.gate.rows <= s.ff);
+                    if let Some(sh) = sh_gpu {
+                        if !gr.matmul_glu(dev(&sh.gate), dev(&sh.up), sh.gate.rows, sh.gate.cols, s.xn, s.g, nb, m.gelu)? {
+                            mm(sh.gate, s.xn, s.g)?;
+                            mm(sh.up, s.xn, s.u)?;
+                            gr.glu(s.g, s.u, nb * sh.gate.rows, m.gelu)?;
+                        }
+                        mm(sh.down, s.g, s.o)?;
+                        gr.flush()?;
+                    }
                     let mut acts: Vec<Act> = (0..nb).map(|_| Act::new(&[])).collect();
                     set_acts(&xh, None, eps, ne, &mut acts);
                     let mut oh = vec![0f32; nb * ne];
-                    self.moe(*router, *gate, *up, *down, shared.as_deref(), &acts, &mut oh, true)?;
+                    self.moe(*router, *gate, *up, *down, if sh_gpu.is_some() { None } else { shared.as_deref() }, &acts, &mut oh, true)?;
+                    clock.lap("hand-off: experts on the CPU");
+                    if let Some(sh) = sh_gpu {
+                        // + sigmoid(gate_inp . x) * the shared expert's output, per token
+                        let mut shy = vec![0f32; nb * ne];
+                        gr.read(s.o, &mut shy)?;
+                        for (b, (or, yr)) in oh.chunks_exact_mut(ne).zip(shy.chunks_exact(ne)).enumerate() {
+                            let gx: f32 = acts[b].f.iter().zip(&sh.gate_inp).map(|(a, w)| a * w).sum();
+                            let gs = 1.0 / (1.0 + (-gx).exp());
+                            for (o, y) in or.iter_mut().zip(yr) {
+                                *o += gs * y;
+                            }
+                        }
+                    }
                     gr.write(s.o, &oh)?;
+                    clock.lap("hand-off: shared expert + copy back");
                 }
                 Ffn::Moe { router, gate, up, down, .. } => {
                     let b = s.moe.as_ref().ok_or("no expert buffers")?;

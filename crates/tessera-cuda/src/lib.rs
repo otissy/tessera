@@ -56,6 +56,7 @@ api! {
     cuGetErrorName: fn(CuResult, *mut *const c_char);
     cuStreamCreate: fn(*mut *mut c_void, u32);
     cuStreamSynchronize: fn(*mut c_void);
+    cuStreamQuery: fn(*mut c_void);
     cuStreamBeginCapture_v2: fn(*mut c_void, u32);
     cuStreamEndCapture: fn(*mut c_void, *mut *mut c_void);
     cuGraphInstantiateWithFlags: fn(*mut *mut c_void, *mut c_void, u64);
@@ -805,6 +806,14 @@ impl Cuda {
 }
 
 impl Graph for Cuda {
+    fn flush(&self) -> Result<(), String> {
+        // on Windows (WDDM) launches are batched until something waits or queries: a query submits them
+        // (it answers "not ready" while work runs, which is not an error here)
+        self.current()?;
+        unsafe { (self.api.cuStreamQuery)(self.stream) };
+        Ok(())
+    }
+
     fn alloc(&self, n: usize) -> Result<DevF, String> {
         self.current()?;
         self.alloc(n * 4)
