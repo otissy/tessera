@@ -22,6 +22,19 @@ pub const GEMM_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/gemm.ptx"));
 /// int8 tensor-core kernels (kernels/mmq.cu, compute_80); empty when not built.
 pub const MMQ_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mmq.ptx"));
 
+/// The PTX of module `name` (matvec, gemm, mmq): from TESSERA_PTX_DIR/<name>.ptx when that is set and the file
+/// exists (to try kernel changes without rebuilding Tessera: same kernel names and arguments), else the built-in one.
+fn ptx_text(name: &str, built_in: &'static str) -> std::borrow::Cow<'static, str> {
+    if let Some(dir) = std::env::var_os("TESSERA_PTX_DIR") {
+        let p = std::path::Path::new(&dir).join(format!("{name}.ptx"));
+        if let Ok(t) = std::fs::read_to_string(&p) {
+            eprintln!("tessera: CUDA kernels from {}", p.display());
+            return t.into();
+        }
+    }
+    built_in.into()
+}
+
 macro_rules! api {
     ($($name:ident : fn($($arg:ty),*);)*) => {
         #[allow(non_snake_case)]
@@ -275,7 +288,7 @@ impl Cuda {
             check(&api, (api.cuCtxSetCurrent)(ctx), "cuCtxSetCurrent")?;
             let mut stream = std::ptr::null_mut();
             check(&api, (api.cuStreamCreate)(&mut stream, 1), "cuStreamCreate")?;
-            let ptx = std::ffi::CString::new(PTX).map_err(|_| "PTX contains a zero byte")?;
+            let ptx = std::ffi::CString::new(ptx_text("matvec", PTX).into_owned()).map_err(|_| "PTX contains a zero byte")?;
             let mut module = std::ptr::null_mut();
             check(&api, (api.cuModuleLoadData)(&mut module, ptx.as_ptr() as *const c_void), "loading the kernels (cuModuleLoadData)")?;
             let mut funcs = Vec::new();
@@ -330,7 +343,7 @@ impl Cuda {
             let mut gemm_q = Vec::new();
             let mut deq16 = Vec::new();
             if !GEMM_PTX.trim().is_empty() && std::env::var_os("TESSERA_CUDA_NO_TC").is_none() {
-                let src = std::ffi::CString::new(GEMM_PTX).map_err(|_| "PTX contains a zero byte")?;
+                let src = std::ffi::CString::new(ptx_text("gemm", GEMM_PTX).into_owned()).map_err(|_| "PTX contains a zero byte")?;
                 let mut gm = std::ptr::null_mut();
                 if (api.cuModuleLoadData)(&mut gm, src.as_ptr() as *const c_void) == 0 {
                     let g2 = |k: &str| {
@@ -380,7 +393,7 @@ impl Cuda {
             let (mut mmq_quant, mut mmq) = (None, Vec::new());
             // opt-in until it beats the f16 tensor-core path (first version: single-buffered)
             if !MMQ_PTX.trim().is_empty() && std::env::var_os("TESSERA_CUDA_MMQ").is_some() {
-                let src = std::ffi::CString::new(MMQ_PTX).map_err(|_| "PTX contains a zero byte")?;
+                let src = std::ffi::CString::new(ptx_text("mmq", MMQ_PTX).into_owned()).map_err(|_| "PTX contains a zero byte")?;
                 let mut mm = std::ptr::null_mut();
                 if (api.cuModuleLoadData)(&mut mm, src.as_ptr() as *const c_void) == 0 {
                     let g3 = |k: &str| {
@@ -654,7 +667,8 @@ impl Cuda {
                     *self.mmq_src.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, n));
                 }
                 let a = Args::new().p(self.base(w)).p(xq).p(xd).p(xs).p(y).i(rows as i32).i(cols as i32).i(nb as i32);
-                return self.launch_keep(f, ((rows as u32).div_ceil(64), (nb as u32).div_ceil(64)), 128, a);
+                // 128 weight rows x 64 tokens per block, 8 warps (kernels/mmq.cu)
+                return self.launch_keep(f, ((rows as u32).div_ceil(128), (nb as u32).div_ceil(64)), 256, a);
             }
         }
         // 16 to 64 tokens straight from the quantised weights on the tensor cores (one 64-token tile, so every weight

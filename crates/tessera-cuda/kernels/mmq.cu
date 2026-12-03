@@ -1,6 +1,6 @@
 // Tessera int8 tensor-core kernels (mma.sync s8, compute 8.0+: RTX 30 series and newer): prompt products straight
 // from the quantised weights, the way llama.cpp's MMQ works. The tokens are rounded to 8 bits per 32 values
-// (scale and sum kept); each weight block is unpacked to int8 in shared memory with its scale (and min); every
+// (scale and sum kept); the weights are unpacked to int8 in shared memory with their scales (and mins); every
 // 32 values of k give one integer tensor-core product per 16 x 8 tile, scaled per (row, token).
 // Compiled to its own PTX (compute_80); older GPUs keep the f16 tensor-core path.
 #include <cuda_fp16.h>
@@ -15,6 +15,11 @@ __device__ __forceinline__ float h2f(const u8* b, int o) {
 __device__ __forceinline__ void scale_min_k4(int j, const u8* q, int& d, int& m) {
     if (j < 4) { d = q[j] & 63; m = q[j + 4] & 63; }
     else { d = (q[j + 4] & 15) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
+}
+// 4 bytes from a 2-aligned address
+__device__ __forceinline__ uint32_t ld2x2(const u8* p) {
+    const unsigned short* h = (const unsigned short*)p;
+    return (uint32_t)h[0] | ((uint32_t)h[1] << 16);
 }
 
 // Tokens to 8 bits per 32 values: xq, scale xd, and xs = xd * sum(xq) (for the K-quant minimums). One warp per block.
@@ -35,77 +40,141 @@ extern "C" __global__ void quantize_q8_1(const float* x, signed char* xq, float*
     }
 }
 
-// ---- weight blocks of 32 to int8: dst[32], scale for values 0..15 and 16..31, and the min (w = s * q - o) ----
+// ---- one stage = 128 values of k = 4 blocks of 32, for 128 weight rows; two threads per row, each unpacks 64
+// values (2 blocks) into the int8 tile and writes their scales: sc[q] = (scale of values 0..15, of 16..31, min) so
+// that w = scale * q - min ----
+#define BM 128
+#define BN 64
+#define AST 144  // bytes per tile row: 128 + 16 (no bank conflicts on the fragment loads)
+
+struct Sc {
+    float lo, hi, o;
+};
+
 struct MQ8_0 {
-    static constexpr int QK = 32, TS = 34, KS = 32;
-    static __device__ __forceinline__ void unpack(const u8* r, int kb, signed char* dst, float& slo, float& shi, float& o) {
-        const u8* b = r + kb * 34;
+    static constexpr int TS = 34, QK = 32, KS = 32;
+    // blocks 2h, 2h+1 of the stage
+    static __device__ __forceinline__ void unpack(const u8* row, int stage, int h, signed char* dst, Sc* sc) {
 #pragma unroll
-        for (int i = 0; i < 32; ++i) dst[i] = (signed char)b[2 + i];
-        slo = shi = h2f(b, 0);
-        o = 0.f;
+        for (int k = 0; k < 2; ++k) {
+            const int q = 2 * h + k;
+            const u8* b = row + (size_t)(stage * 4 + q) * 34;
+            uint32_t w[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) w[i] = ld2x2(b + 2 + 4 * i);
+            *(uint4*)(dst + 32 * q) = make_uint4(w[0], w[1], w[2], w[3]);
+            *(uint4*)(dst + 32 * q + 16) = make_uint4(w[4], w[5], w[6], w[7]);
+            const float d = h2f(b, 0);
+            sc[q] = {d, d, 0.f};
+        }
     }
 };
 struct MQ4_0 {
-    static constexpr int QK = 32, TS = 18, KS = 32;
-    static __device__ __forceinline__ void unpack(const u8* r, int kb, signed char* dst, float& slo, float& shi, float& o) {
-        const u8* b = r + kb * 18;
+    static constexpr int TS = 18, QK = 32, KS = 32;
+    static __device__ __forceinline__ void unpack(const u8* row, int stage, int h, signed char* dst, Sc* sc) {
 #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            dst[i] = (signed char)((b[2 + i] & 15) - 8);
-            dst[i + 16] = (signed char)((b[2 + i] >> 4) - 8);
+        for (int k = 0; k < 2; ++k) {
+            const int q = 2 * h + k;
+            const u8* b = row + (size_t)(stage * 4 + q) * 18;
+            uint32_t lo[4], hi[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t w = ld2x2(b + 2 + 4 * i);
+                // nibble - 8 per byte (wraps to the signed value)
+                lo[i] = __vsub4(w & 0x0f0f0f0f, 0x08080808);
+                hi[i] = __vsub4((w >> 4) & 0x0f0f0f0f, 0x08080808);
+            }
+            *(uint4*)(dst + 32 * q) = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+            *(uint4*)(dst + 32 * q + 16) = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+            const float d = h2f(b, 0);
+            sc[q] = {d, d, 0.f};
         }
-        slo = shi = h2f(b, 0);
-        o = 0.f;
     }
 };
 struct MQ4_K {
-    static constexpr int QK = 256, TS = 144, KS = 32;
-    static __device__ __forceinline__ void unpack(const u8* r, int kb, signed char* dst, float& slo, float& shi, float& o) {
-        const u8* b = r + (kb >> 3) * 144;
-        const int j = kb & 7;
-        int sc, mn;
-        scale_min_k4(j, b + 4, sc, mn);
-        const u8* q = b + 16 + 32 * (j >> 1);
-        const bool hi = j & 1;
+    static constexpr int TS = 144, QK = 256, KS = 32;
+    // stage s: blocks 4s..4s+3 of the superblock (stage / 2); thread h: quant bytes 32 * (2 * (s & 1) + h) hold
+    // block 2p (low nibbles) and 2p+1 (high nibbles), p = 2 * (s & 1) + h
+    static __device__ __forceinline__ void unpack(const u8* row, int stage, int h, signed char* dst, Sc* sc) {
+        const u8* b = row + (size_t)(stage >> 1) * 144;
+        const int p = 2 * (stage & 1) + h;
+        const uint4* src = (const uint4*)(b + 16 + 32 * p);
+        const uint4 v0 = src[0], v1 = src[1];
+        const uint32_t w[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+        uint32_t lo[8], hi[8];
 #pragma unroll
-        for (int i = 0; i < 32; ++i) dst[i] = (signed char)(hi ? (q[i] >> 4) : (q[i] & 15));
-        slo = shi = h2f(b, 0) * sc;
-        o = h2f(b, 2) * mn;
+        for (int i = 0; i < 8; ++i) {
+            lo[i] = w[i] & 0x0f0f0f0f;
+            hi[i] = (w[i] >> 4) & 0x0f0f0f0f;
+        }
+        *(uint4*)(dst + 64 * h) = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+        *(uint4*)(dst + 64 * h + 16) = make_uint4(lo[4], lo[5], lo[6], lo[7]);
+        *(uint4*)(dst + 64 * h + 32) = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+        *(uint4*)(dst + 64 * h + 48) = make_uint4(hi[4], hi[5], hi[6], hi[7]);
+        const float d = h2f(b, 0), dm = h2f(b, 2);
+        int s0, m0, s1, m1;
+        scale_min_k4(2 * p, b + 4, s0, m0);
+        scale_min_k4(2 * p + 1, b + 4, s1, m1);
+        sc[2 * h] = {d * s0, d * s0, dm * m0};
+        sc[2 * h + 1] = {d * s1, d * s1, dm * m1};
     }
 };
 struct MQ5_K {
-    static constexpr int QK = 256, TS = 176, KS = 32;
-    static __device__ __forceinline__ void unpack(const u8* r, int kb, signed char* dst, float& slo, float& shi, float& o) {
-        const u8* b = r + (kb >> 3) * 176;
-        const int j = kb & 7;
-        int sc, mn;
-        scale_min_k4(j, b + 4, sc, mn);
-        const u8* q = b + 48 + 32 * (j >> 1);
-        const bool hi = j & 1;
-        const int bit = 1 << j;
+    static constexpr int TS = 176, QK = 256, KS = 32;
+    static __device__ __forceinline__ void unpack(const u8* row, int stage, int h, signed char* dst, Sc* sc) {
+        const u8* b = row + (size_t)(stage >> 1) * 176;
+        const int p = 2 * (stage & 1) + h;
+        const uint4* src = (const uint4*)(b + 48 + 32 * p);
+        const uint4* qh = (const uint4*)(b + 16);
+        const uint4 v0 = src[0], v1 = src[1], h0 = qh[0], h1 = qh[1];
+        const uint32_t w[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+        const uint32_t hb[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+        uint32_t lo[8], hi[8];
 #pragma unroll
-        for (int i = 0; i < 32; ++i) dst[i] = (signed char)((hi ? (q[i] >> 4) : (q[i] & 15)) + ((b[16 + i] & bit) ? 16 : 0));
-        slo = shi = h2f(b, 0) * sc;
-        o = h2f(b, 2) * mn;
+        for (int i = 0; i < 8; ++i) {
+            lo[i] = (w[i] & 0x0f0f0f0f) | (((hb[i] >> (2 * p)) & 0x01010101) << 4);
+            hi[i] = ((w[i] >> 4) & 0x0f0f0f0f) | (((hb[i] >> (2 * p + 1)) & 0x01010101) << 4);
+        }
+        *(uint4*)(dst + 64 * h) = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+        *(uint4*)(dst + 64 * h + 16) = make_uint4(lo[4], lo[5], lo[6], lo[7]);
+        *(uint4*)(dst + 64 * h + 32) = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+        *(uint4*)(dst + 64 * h + 48) = make_uint4(hi[4], hi[5], hi[6], hi[7]);
+        const float d = h2f(b, 0), dm = h2f(b, 2);
+        int s0, m0, s1, m1;
+        scale_min_k4(2 * p, b + 4, s0, m0);
+        scale_min_k4(2 * p + 1, b + 4, s1, m1);
+        sc[2 * h] = {d * s0, d * s0, dm * m0};
+        sc[2 * h + 1] = {d * s1, d * s1, dm * m1};
     }
 };
 struct MQ6_K {
-    static constexpr int QK = 256, TS = 210, KS = 16;
-    static __device__ __forceinline__ void unpack(const u8* r, int kb, signed char* dst, float& slo, float& shi, float& o) {
-        const u8* b = r + (kb >> 3) * 210;
-        const int i0 = (kb & 7) * 32, n = i0 >> 7, g = (i0 & 127) >> 5;
-        const u8* ql = b + 64 * n + ((g & 1) ? 32 : 0);
-        const u8* qh = b + 128 + 32 * n;
+    static constexpr int TS = 210, QK = 256, KS = 16;
+    // stage s = half n of the superblock: values l + 32 g (g = 0..3) from ql[l] / ql[l + 32] (low / high nibble) and
+    // 2 bits of qh[l]; thread h takes l = 16 h .. 16 h + 15 of every g. Superblocks are only 2-aligned.
+    static __device__ __forceinline__ void unpack(const u8* row, int stage, int h, signed char* dst, Sc* sc) {
+        const u8* b = row + (size_t)(stage >> 1) * 210;
+        const int n = stage & 1;
+        const u8* ql = b + 64 * n + 16 * h;
+        const u8* qh = b + 128 + 32 * n + 16 * h;
 #pragma unroll
-        for (int l = 0; l < 32; ++l) {
-            const int lo = (g & 2) ? (ql[l] >> 4) : (ql[l] & 15);
-            dst[l] = (signed char)((lo | (((qh[l] >> (2 * g)) & 3) << 4)) - 32);
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t a = ld2x2(ql + 4 * i), c = ld2x2(ql + 32 + 4 * i), hh = ld2x2(qh + 4 * i);
+            const uint32_t v0 = (a & 0x0f0f0f0f) | ((hh & 0x03030303) << 4);
+            const uint32_t v1 = (c & 0x0f0f0f0f) | (((hh >> 2) & 0x03030303) << 4);
+            const uint32_t v2 = ((a >> 4) & 0x0f0f0f0f) | (((hh >> 4) & 0x03030303) << 4);
+            const uint32_t v3 = ((c >> 4) & 0x0f0f0f0f) | (((hh >> 6) & 0x03030303) << 4);
+            *(uint32_t*)(dst + 0 + 16 * h + 4 * i) = __vsub4(v0, 0x20202020);
+            *(uint32_t*)(dst + 32 + 16 * h + 4 * i) = __vsub4(v1, 0x20202020);
+            *(uint32_t*)(dst + 64 + 16 * h + 4 * i) = __vsub4(v2, 0x20202020);
+            *(uint32_t*)(dst + 96 + 16 * h + 4 * i) = __vsub4(v3, 0x20202020);
         }
         const float d = h2f(b, 208);
-        slo = d * (float)(signed char)b[192 + 8 * n + 2 * g];
-        shi = d * (float)(signed char)b[192 + 8 * n + 2 * g + 1];
-        o = 0.f;
+        const signed char* s = (const signed char*)(b + 192 + 8 * n);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int g = 2 * h + k;
+            sc[g] = {d * (float)s[2 * g], d * (float)s[2 * g + 1], 0.f};
+        }
     }
 };
 
@@ -120,23 +189,28 @@ __device__ __forceinline__ void mma_k16(int& d0, int& d1, int& d2, int& d3, int 
                  : "r"(a0), "r"(a1), "r"(b0), "r"(0));
 }
 
-// y[t * rows + r] = sum_k W[r][k] x[t][k] for a 64 x 64 tile per block (4 warps, 2 x 2, each 32 x 32: 2 x 4 tiles of
-// 16 x 8). k goes in stages of 128 (4 blocks of 32). cols % 128 == 0.
-#define MM 64
-#define MN 64
-#define MSTR 144  // bytes per row in shared memory: 128 + 16 (no bank conflicts on the fragment loads)
+// y[t * rows + r] = sum_k W[r][k] x[t][k] for a 128 x 64 tile per block: 8 warps (4 x 2), each 32 x 32 = 2 x 4 tiles
+// of 16 x 8. k goes in stages of 128 (4 blocks of 32); the tokens of the next stage are loaded into registers while
+// this one is multiplied. cols % 128 == 0.
 template <class T>
 __device__ __forceinline__ void mmq_body(const u8* w, const signed char* xq, const float* xd, const float* xs, float* y, int rows,
                                          int cols, int nb) {
-    __shared__ __align__(16) signed char as[MM * MSTR];
-    __shared__ __align__(16) signed char bs[MN * MSTR];
-    __shared__ float asl[MM][4], ash[MM][4], ao[MM][4];
-    __shared__ float bd[MN][4], bsm[MN][4];
+    __shared__ __align__(16) signed char as[BM * AST];
+    __shared__ __align__(16) signed char bs[BN * AST];
+    __shared__ Sc asc[BM][4];
+    __shared__ float2 bsc[BN][4];  // (scale, scale * sum)
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-    const int m0 = blockIdx.x * MM, n0 = blockIdx.y * MN;
-    const int wm = (warp & 1) * 32, wn = (warp >> 1) * 32;
+    const int m0 = blockIdx.x * BM, n0 = blockIdx.y * BN;
+    const int wm = (warp & 3) * 32, wn = (warp >> 2) * 32;
     const size_t row_bytes = (size_t)(cols / T::QK) * T::TS;
-    const int nkb = cols / 32;
+    const int nkb = cols / 32, stages = cols / 128;
+    // weights: thread -> (row, half); tokens: thread -> 2 pieces of 16 bytes
+    const int ar = tid >> 1, ah = tid & 1;
+    const u8* wrow = w + (size_t)min(m0 + ar, rows - 1) * row_bytes;
+    const bool aok = m0 + ar < rows;
+    const int br = tid >> 2, bc = (tid & 3) * 32;
+    const bool bok = n0 + br < nb;
+    const signed char* xrow = xq + (size_t)min(n0 + br, nb - 1) * cols;
     float acc[2][4][4];
 #pragma unroll
     for (int i = 0; i < 2; ++i)
@@ -144,38 +218,35 @@ __device__ __forceinline__ void mmq_body(const u8* w, const signed char* xq, con
         for (int j = 0; j < 4; ++j)
 #pragma unroll
             for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.f;
-    for (int kb0 = 0; kb0 < nkb; kb0 += 4) {
+    uint4 xb0 = make_uint4(0, 0, 0, 0), xb1 = xb0;
+    if (bok) {
+        xb0 = *(const uint4*)(xrow + bc);
+        xb1 = *(const uint4*)(xrow + bc + 16);
+    }
+    for (int st = 0; st < stages; ++st) {
         __syncthreads();
-        // weights: 64 rows x 4 blocks, two per thread
-#pragma unroll
-        for (int it = 0; it < 2; ++it) {
-            const int item = tid + it * 128, r = item >> 2, q = item & 3;
-            float slo = 0.f, shi = 0.f, o = 0.f;
-            signed char* dst = as + r * MSTR + 32 * q;
-            if (m0 + r < rows) {
-                T::unpack(w + (size_t)(m0 + r) * row_bytes, kb0 + q, dst, slo, shi, o);
-            } else {
-#pragma unroll
-                for (int i = 0; i < 32; ++i) dst[i] = 0;
-            }
-            asl[r][q] = slo;
-            ash[r][q] = shi;
-            ao[r][q] = o;
+        // this stage's weights straight into the tile, the tokens from the registers
+        if (aok) {
+            T::unpack(wrow, st, ah, as + ar * AST, asc[ar]);
+        } else {
+            *(uint4*)(as + ar * AST + 64 * ah) = make_uint4(0, 0, 0, 0);
+            *(uint4*)(as + ar * AST + 64 * ah + 16) = make_uint4(0, 0, 0, 0);
+            *(uint4*)(as + ar * AST + 64 * ah + 32) = make_uint4(0, 0, 0, 0);
+            *(uint4*)(as + ar * AST + 64 * ah + 48) = make_uint4(0, 0, 0, 0);
+            asc[ar][2 * ah] = {0.f, 0.f, 0.f};
+            asc[ar][2 * ah + 1] = {0.f, 0.f, 0.f};
         }
-        // tokens: 64 x 128 bytes in 16-byte pieces (4 per thread), and their scales
-#pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            const int p = tid + it * 128, r = p >> 3, c = (p & 7) * 16;
-            uint4 v = make_uint4(0, 0, 0, 0);
-            if (n0 + r < nb) v = *(const uint4*)(xq + (size_t)(n0 + r) * cols + kb0 * 32 + c);
-            *(uint4*)(bs + r * MSTR + c) = v;
-        }
-#pragma unroll
-        for (int it = 0; it < 2; ++it) {
-            const int item = tid + it * 128, r = item >> 2, q = item & 3;
+        *(uint4*)(bs + br * AST + bc) = xb0;
+        *(uint4*)(bs + br * AST + bc + 16) = xb1;
+        {
+            const int r = tid >> 2, q = tid & 3;
             const bool ok = n0 + r < nb;
-            bd[r][q] = ok ? xd[(size_t)(n0 + r) * nkb + kb0 + q] : 0.f;
-            bsm[r][q] = ok ? xs[(size_t)(n0 + r) * nkb + kb0 + q] : 0.f;
+            const size_t o = (size_t)(n0 + r) * nkb + st * 4 + q;
+            bsc[r][q] = ok ? make_float2(xd[o], xs[o]) : make_float2(0.f, 0.f);
+        }
+        if (st + 1 < stages && bok) {
+            xb0 = *(const uint4*)(xrow + (st + 1) * 128 + bc);
+            xb1 = *(const uint4*)(xrow + (st + 1) * 128 + bc + 16);
         }
         __syncthreads();
 #pragma unroll
@@ -183,42 +254,45 @@ __device__ __forceinline__ void mmq_body(const u8* w, const signed char* xq, con
             int a[2][4], b[4][2];
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                const signed char* ar = as + (wm + 16 * i + g) * MSTR + 32 * q + 4 * t;
-                a[i][0] = *(const int*)ar;
-                a[i][1] = *(const int*)(ar + 8 * MSTR);
-                a[i][2] = *(const int*)(ar + 16);
-                a[i][3] = *(const int*)(ar + 8 * MSTR + 16);
+                const signed char* p = as + (wm + 16 * i + g) * AST + 32 * q + 4 * t;
+                a[i][0] = *(const int*)p;
+                a[i][1] = *(const int*)(p + 8 * AST);
+                a[i][2] = *(const int*)(p + 16);
+                a[i][3] = *(const int*)(p + 8 * AST + 16);
             }
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const signed char* br = bs + (wn + 8 * j + g) * MSTR + 32 * q + 4 * t;
-                b[j][0] = *(const int*)br;
-                b[j][1] = *(const int*)(br + 16);
+                const signed char* p = bs + (wn + 8 * j + g) * AST + 32 * q + 4 * t;
+                b[j][0] = *(const int*)p;
+                b[j][1] = *(const int*)(p + 16);
+            }
+            float2 tb[4][2];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                tb[j][0] = bsc[wn + 8 * j + 2 * t][q];
+                tb[j][1] = bsc[wn + 8 * j + 2 * t + 1][q];
             }
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                const int r0 = wm + 16 * i + g, r1 = r0 + 8;
-                const float sl0 = asl[r0][q], sh0 = ash[r0][q], o0 = ao[r0][q];
-                const float sl1 = asl[r1][q], sh1 = ash[r1][q], o1 = ao[r1][q];
+                const Sc s0 = asc[wm + 16 * i + g][q], s1 = asc[wm + 16 * i + g + 8][q];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const int c0 = wn + 8 * j + 2 * t, c1 = c0 + 1;
-                    const float d0 = bd[c0][q], d1 = bd[c1][q], s0 = bsm[c0][q], s1 = bsm[c1][q];
+                    const float2 c0 = tb[j][0], c1 = tb[j][1];
                     if (T::KS == 32) {
                         int x0, x1, x2, x3;
                         mma_k32(x0, x1, x2, x3, a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1]);
-                        acc[i][j][0] += sl0 * d0 * (float)x0 - o0 * s0;
-                        acc[i][j][1] += sl0 * d1 * (float)x1 - o0 * s1;
-                        acc[i][j][2] += sl1 * d0 * (float)x2 - o1 * s0;
-                        acc[i][j][3] += sl1 * d1 * (float)x3 - o1 * s1;
+                        acc[i][j][0] += s0.lo * c0.x * (float)x0 - s0.o * c0.y;
+                        acc[i][j][1] += s0.lo * c1.x * (float)x1 - s0.o * c1.y;
+                        acc[i][j][2] += s1.lo * c0.x * (float)x2 - s1.o * c0.y;
+                        acc[i][j][3] += s1.lo * c1.x * (float)x3 - s1.o * c1.y;
                     } else {
                         int x0, x1, x2, x3, z0, z1, z2, z3;
                         mma_k16(x0, x1, x2, x3, a[i][0], a[i][1], b[j][0]);
                         mma_k16(z0, z1, z2, z3, a[i][2], a[i][3], b[j][1]);
-                        acc[i][j][0] += d0 * (sl0 * (float)x0 + sh0 * (float)z0);
-                        acc[i][j][1] += d1 * (sl0 * (float)x1 + sh0 * (float)z1);
-                        acc[i][j][2] += d0 * (sl1 * (float)x2 + sh1 * (float)z2);
-                        acc[i][j][3] += d1 * (sl1 * (float)x3 + sh1 * (float)z3);
+                        acc[i][j][0] += c0.x * (s0.lo * (float)x0 + s0.hi * (float)z0);
+                        acc[i][j][1] += c1.x * (s0.lo * (float)x1 + s0.hi * (float)z1);
+                        acc[i][j][2] += c0.x * (s1.lo * (float)x2 + s1.hi * (float)z2);
+                        acc[i][j][3] += c1.x * (s1.lo * (float)x3 + s1.hi * (float)z3);
                     }
                 }
             }
@@ -237,7 +311,7 @@ __device__ __forceinline__ void mmq_body(const u8* w, const signed char* xq, con
 }
 
 #define MMQ(name, T)                                                                                                     \
-    extern "C" __global__ void __launch_bounds__(128) mmq_##name(const u8* w, const signed char* xq, const float* xd,  \
+    extern "C" __global__ void __launch_bounds__(256) mmq_##name(const u8* w, const signed char* xq, const float* xd,  \
                                                                  const float* xs, float* y, int rows, int cols, int nb) { \
         mmq_body<T>(w, xq, xd, xs, y, rows, cols, nb);                                                                  \
     }
