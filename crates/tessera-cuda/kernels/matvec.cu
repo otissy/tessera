@@ -916,6 +916,100 @@ __device__ __forceinline__ void qkv_post_body(float* q, const float* k, const fl
 QKV_POST(qkv_post, float)
 QKV_POST(qkv_post_h, __half)
 
+// The same, one warp per (head slot, token), 4 per block: the row stays in registers (8 values per lane, hd <= 256),
+// the norm is a warp sum and rope reads its partner values from the warp's own strip of shared memory. The block
+// version above spends most of its time in block-wide syncs on prompts (24 x 512 blocks for Qwen3-0.6B).
+template <class KV>
+__device__ __forceinline__ void qkv_post_warp(float* q, const float* k, const float* v, KV* kc, KV* vc, const float* bq,
+                                              const float* bk, const float* bv, const float* qn, const float* kn, int n_head,
+                                              int n_kv, int hd, int n_dims, int pos0, const int* pp, float pscale, float base,
+                                              const float* ff, int neox, float mscale, float eps, int nb, float* strip) {
+    const int lane = threadIdx.x & 31, item = blockIdx.x * 4 + (threadIdx.x >> 5), slots = n_head + n_kv;
+    if (item >= slots * nb) return;
+    const int b = item / slots, slot = item - b * slots;
+    const int pos = (pp ? *pp : pos0) + b;
+    const bool isq = slot < n_head;
+    const int h = isq ? slot : slot - n_head;
+    const float* src = isq ? q + ((size_t)b * n_head + h) * hd : k + ((size_t)b * n_kv + h) * hd;
+    const float* bias = isq ? bq : bk;
+    const float* nw = isq ? qn : kn;
+    float x[8];
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int d = lane + 32 * j;
+        x[j] = d < hd ? src[d] + (bias ? bias[h * hd + d] : 0.f) : 0.f;
+        ss += x[j] * x[j];
+    }
+    if (nw) {
+        for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffff, ss, o);
+        const float sc = rsqrtf(ss / hd + eps);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int d = lane + 32 * j;
+            if (d < hd) x[j] *= sc * nw[d];
+        }
+    }
+    if (n_dims > 0) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int d = lane + 32 * j;
+            if (d < hd) strip[d] = x[j];
+        }
+        __syncwarp();
+        const int half = n_dims / 2;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int d = lane + 32 * j;
+            if (d < n_dims) {
+                // pair (a, c): a' = a cos - c sin, c' = a sin + c cos
+                const bool first = neox ? d < half : (d & 1) == 0;
+                const int i = neox ? (first ? d : d - half) : d >> 1;
+                const int p = neox ? (first ? d + half : d - half) : d ^ 1;
+                float theta = pos * pscale * powf(base, -(2.f * i) / n_dims);
+                if (ff) theta /= ff[i];
+                float sn, cs;
+                sincosf(theta, &sn, &cs);
+                sn *= mscale;
+                cs *= mscale;
+                const float xp = strip[p];
+                x[j] = first ? x[j] * cs - xp * sn : xp * sn + x[j] * cs;
+            }
+        }
+    }
+    if (isq) {
+        float* dst = q + ((size_t)b * n_head + h) * hd;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int d = lane + 32 * j;
+            if (d < hd) dst[d] = x[j];
+        }
+    } else {
+        const size_t row = (size_t)pos * n_kv * hd + (size_t)h * hd;
+        const float* vs = v + ((size_t)b * n_kv + h) * hd;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int d = lane + 32 * j;
+            if (d < hd) {
+                KVT<KV>::st(kc + row + d, x[j]);
+                KVT<KV>::st(vc + row + d, vs[d] + (bv ? bv[h * hd + d] : 0.f));
+            }
+        }
+    }
+}
+
+#define QKV_POST_W(NAME, KV)                                                                                             \
+    extern "C" __global__ void __launch_bounds__(128) NAME(float* q, const float* k, const float* v, KV* kc, KV* vc,     \
+                                    const float* bq, const float* bk, const float* bv, const float* qn, const float* kn, \
+                                    int n_head, int n_kv, int hd, int n_dims, int pos0, const int* pp, float pscale,     \
+                                    float base, const float* ff, int neox, float mscale, float eps, int nb) {            \
+        __shared__ float strips[4][256];                                                                                 \
+        qkv_post_warp<KV>(q, k, v, kc, vc, bq, bk, bv, qn, kn, n_head, n_kv, hd, n_dims, pos0, pp, pscale, base, ff,     \
+                          neox, mscale, eps, nb, strips[threadIdx.x >> 5]);                                              \
+    }
+QKV_POST_W(qkv_post_w, float)
+QKV_POST_W(qkv_post_w_h, __half)
+
 // ---- mixture of experts on the GPU (no trip to the CPU: the chosen experts stay in GPU memory) ----
 
 // Router logits of nb tokens -> the k chosen experts and their weights, one warp per token. Ties go to the lower

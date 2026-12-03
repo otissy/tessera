@@ -196,6 +196,9 @@ pub struct Cuda {
     mmq: Vec<(GgmlType, CuFunction)>,
     mmq_buf: Mutex<(u64, u64, u64, usize)>,
     mmq_src: Mutex<Option<(u64, usize)>>,
+    /// the activation the f16 scratch holds a copy of: (source, values, scratch); matrices on the same input (q, k,
+    /// v; gate, up) convert it once
+    f16_src: Mutex<Option<(u64, usize, u64)>>,
     /// unpack to f16, 16 values per thread
     deq16: Vec<(GgmlType, CuFunction)>,
     f16s: Mutex<(u64, usize, u64, usize)>,
@@ -398,6 +401,7 @@ impl Cuda {
             for k in [
                 "rms_norm", "rope", "attention", "add", "add_bias", "glu", "store_kv", "attention2", "rope_x", "store_kv_x", "attention2_x", "flash_attn_64",
                 "flash_attn_128", "flash_attn_256", "flash_combine", "add_rms_norm", "qkv_post", "moe_route", "moe_combine", "qkv_post_h",
+                "qkv_post_w", "qkv_post_w_h",
                 "flash_attn_h_64", "flash_attn_h_128", "flash_attn_h_256", "flash_decode_64", "flash_decode_128", "flash_decode_256",
                 "flash_decode_h_64", "flash_decode_h_128", "flash_decode_h_256", "rms_norm_q8", "mvq3", "flash_decode2_64",
                 "flash_decode2_128", "flash_decode2_256", "flash_decode2_h_64", "flash_decode2_h_128", "flash_decode2_h_256",
@@ -518,6 +522,7 @@ impl Cuda {
                 mmq,
                 mmq_buf: Mutex::new((0, 0, 0, 0)),
                 mmq_src: Mutex::new(None),
+                f16_src: Mutex::new(None),
                 deq16,
                 f16s: Mutex::new((0, 0, 0, 0)),
                 ops,
@@ -590,6 +595,7 @@ impl Cuda {
         *self.q8_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.q8_y.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.mmq_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.f16_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.launch_keep(f, grid, block, a)
     }
 
@@ -677,22 +683,37 @@ impl Cuda {
                 }
                 let (wf, xf) = (sc.0, sc.2);
                 drop(sc);
+                // these kernels write only the scratch and y: the converted input stays valid for the next matrix
+                // on the same input (y is never that input); other cached copies are dropped as usual
+                *self.q8_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *self.q8_y.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *self.mmq_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 match self.deq16.iter().find(|(t, _)| *t == ty).map(|(_, f)| *f).filter(|_| cols % 32 == 0) {
-                    Some(d16) => self.launch(d16, ((cols as u32 / 16).div_ceil(256), rows as u32), 256, Args::new().p(self.base(w)).p(wf).i(rows as i32).i(cols as i32))?,
-                    None => self.launch(dq, ((cols as u32).div_ceil(256), rows as u32), 256, Args::new().p(self.base(w)).p(wf).i(rows as i32).i(cols as i32))?,
+                    Some(d16) => self.launch_keep(d16, ((cols as u32 / 16).div_ceil(256), rows as u32), 256, Args::new().p(self.base(w)).p(wf).i(rows as i32).i(cols as i32))?,
+                    None => self.launch_keep(dq, ((cols as u32).div_ceil(256), rows as u32), 256, Args::new().p(self.base(w)).p(wf).i(rows as i32).i(cols as i32))?,
                 }
                 let total = nbp * cols;
-                self.launch(tf, ((total as u32).div_ceil(256), 1), 256, Args::new().p(x).p(xf).i((nb * cols) as i32).i(total as i32))?;
+                let src = (x, nb * cols, xf);
+                let mut fs = self.f16_src.lock().unwrap_or_else(|e| e.into_inner());
+                if *fs != Some(src) || y == x {
+                    self.launch_keep(tf, ((total as u32).div_ceil(256), 1), 256, Args::new().p(x).p(xf).i((nb * cols) as i32).i(total as i32))?;
+                    *fs = Some(src);
+                }
+                drop(fs);
                 let a = Args::new().p(wf).p(xf).p(y).i(rows as i32).i(cols as i32).i(nbp as i32).i(nb as i32);
                 // 128 x 128 tiles only when there are enough of them to fill the GPU (about 4 per SM)
                 let big_tiles = rows.div_ceil(128) * nbp.div_ceil(128);
+                if y == x {
+                    // in place: the input copy is gone after this
+                    *self.f16_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
                 if let Some(g2) = self.gemm_t2.filter(|_| cols % 32 == 0 && nb >= 128 && big_tiles >= 4 * self.sms) {
-                    return self.launch(g2, ((rows as u32).div_ceil(128), (nbp as u32).div_ceil(128)), 256, a);
+                    return self.launch_keep(g2, ((rows as u32).div_ceil(128), (nbp as u32).div_ceil(128)), 256, a);
                 }
                 if let Some(gt) = self.gemm_t.filter(|_| cols % 32 == 0) {
-                    return self.launch(gt, ((rows as u32).div_ceil(128), (nbp as u32).div_ceil(64)), 256, a);
+                    return self.launch_keep(gt, ((rows as u32).div_ceil(128), (nbp as u32).div_ceil(64)), 256, a);
                 }
-                return self.launch(gm, ((rows as u32).div_ceil(64), (nbp as u32).div_ceil(64)), 128, a);
+                return self.launch_keep(gm, ((rows as u32).div_ceil(64), (nbp as u32).div_ceil(64)), 128, a);
             }
         }
         // one token on a format with a dp4a kernel: 8-bit activation, integer dot products
@@ -823,6 +844,8 @@ impl Graph for Cuda {
     fn write(&self, d: DevF, x: &[f32]) -> Result<(), String> {
         *self.q8_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.q8_y.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.mmq_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.f16_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.h2d(d, x.as_ptr() as *const c_void, x.len() * 4)
     }
 
@@ -1059,6 +1082,8 @@ impl Graph for Cuda {
 
     fn qkv_post(&self, p: &QkvPost) -> Result<bool, String> {
         let half = self.kv_half(p.hd);
+        // the warp version (4 heads per block) unless TESSERA_CUDA_QKV_BLOCK is set
+        let warp = if std::env::var_os("TESSERA_CUDA_QKV_BLOCK").is_none() { self.op(if half { "qkv_post_w_h" } else { "qkv_post_w" }).ok() } else { None };
         let Ok(f) = self.op(if half { "qkv_post_h" } else { "qkv_post" }) else { return Ok(false) };
         if p.hd > 256 || std::env::var_os("TESSERA_CUDA_NO_FUSE").is_some() {
             return Ok(false);
@@ -1086,7 +1111,13 @@ impl Graph for Cuda {
             .i(p.neox as i32)
             .f(p.mscale)
             .f(p.eps);
-        self.launch(f, ((p.n_head + p.n_kv) as u32, p.nb as u32), 128, a)?;
+        match warp {
+            Some(fw) => {
+                let items = (p.n_head + p.n_kv) * p.nb;
+                self.launch(fw, (items.div_ceil(4) as u32, 1), 128, a.i(p.nb as i32))?;
+            }
+            None => self.launch(f, ((p.n_head + p.n_kv) as u32, p.nb as u32), 128, a)?,
+        }
         Ok(true)
     }
 
@@ -1248,6 +1279,7 @@ impl Graph for Cuda {
         *self.q8_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.q8_y.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.mmq_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.f16_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Ok(true)
     }
 
