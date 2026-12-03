@@ -648,9 +648,10 @@ impl Cuda {
     fn launch_matmul(&self, w: DevMat, ty: GgmlType, rows: usize, cols: usize, x: u64, y: u64, nb: usize) -> Result<(), String> {
         const WARPS: u32 = 4;
         let gx = (rows as u32).div_ceil(WARPS);
-        // 16+ tokens on the int8 tensor cores (Ampere+): tokens rounded to 8 bits once per input, products straight
+        // 65+ tokens on the int8 tensor cores (Ampere+): tokens rounded to 8 bits once per input, products straight
         // from the quantised weights
-        if nb >= 16 && cols % 128 == 0 {
+        // (from 65 tokens: a tile is 128 tokens wide; 16 to 64 go to the f16 kernels below)
+        if nb > 64 && cols % 128 == 0 {
             if let (Some(q), Some(f)) = (self.mmq_quant, self.mmq.iter().find(|(t, _)| *t == ty).map(|(_, f)| *f)) {
                 let n = nb * cols;
                 let mut b = self.mmq_buf.lock().unwrap_or_else(|e| e.into_inner());
@@ -667,8 +668,8 @@ impl Cuda {
                     *self.mmq_src.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, n));
                 }
                 let a = Args::new().p(self.base(w)).p(xq).p(xd).p(xs).p(y).i(rows as i32).i(cols as i32).i(nb as i32);
-                // 128 weight rows x 64 tokens per block, 8 warps (kernels/mmq.cu)
-                return self.launch_keep(f, ((rows as u32).div_ceil(128), (nb as u32).div_ceil(64)), 256, a);
+                // 128 weight rows x 128 tokens per block, 8 warps (kernels/mmq.cu)
+                return self.launch_keep(f, ((rows as u32).div_ceil(128), (nb as u32).div_ceil(128)), 256, a);
             }
         }
         // 16 to 64 tokens straight from the quantised weights on the tensor cores (one 64-token tile, so every weight
