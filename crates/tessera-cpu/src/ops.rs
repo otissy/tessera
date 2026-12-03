@@ -86,18 +86,26 @@ pub fn matmul_refs(w: &QMatrix, refs: &[&Act], out: &mut [f32]) {
     let per = rows.div_ceil(tasks);
     let o = SharedMut::new(out);
     let per_pass = crate::tune::acts_per_pass();
+    // rows of a tile: about 64 KB of weights, so the tile stays in L2 while every group of activations (a few KB,
+    // in L1) passes over it. Row by row instead, a long prompt streamed all its activations from L2 for every row
+    // (Qwen3-0.6B, 128 tokens: 128 KB per row).
+    let tile = if nb > per_pass { ((64usize << 10) / w.row_bytes.max(1)).clamp(1, 256) } else { usize::MAX };
     pool.run(rows.div_ceil(per), &|t| {
         let (r0, r1) = (t * per, ((t + 1) * per).min(rows));
         let mut tmp = [0f32; qdot::MAX_N];
-        // row-major: a weight row stays in cache while it meets every activation
-        for r in r0..r1 {
+        let mut ra = r0;
+        while ra < r1 {
+            let rb = ra.saturating_add(tile).min(r1);
             for (c, group) in refs.chunks(per_pass).enumerate() {
-                w.row_dots(r, group, &mut tmp[..group.len()]);
-                for (k, v) in tmp[..group.len()].iter().enumerate() {
-                    // SAFETY: task t writes only rows r0..r1 of each output
-                    unsafe { *o.slice((c * per_pass + k) * rows + r, 1).get_unchecked_mut(0) = *v };
+                for r in ra..rb {
+                    w.row_dots(r, group, &mut tmp[..group.len()]);
+                    for (k, v) in tmp[..group.len()].iter().enumerate() {
+                        // SAFETY: task t writes only rows r0..r1 of each output
+                        unsafe { *o.slice((c * per_pass + k) * rows + r, 1).get_unchecked_mut(0) = *v };
+                    }
                 }
             }
+            ra = rb;
         }
     });
 }
