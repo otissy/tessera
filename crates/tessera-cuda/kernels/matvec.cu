@@ -1603,18 +1603,27 @@ GDN_REC(256)
 
 
 // ---- the same layer for prompts: the tokens in parallel wherever they can be ----
-// Conv for every (channel, token) at once into `out`; the input stays (gdn_hist reads it afterwards).
+// Conv for every channel and every run of 16 tokens at once into `out`; the input stays (gdn_hist reads it
+// afterwards). Each thread slides a window over its run, so every input is read once (plus kc-1 before the run).
 extern "C" __global__ void gdn_conv_par(const float* x, const float* hist, const float* w, float* out, int nb, int channels, int kc) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x, b = blockIdx.y;
-    if (c >= channels || b >= nb) return;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, b0 = blockIdx.y * 16;
+    if (c >= channels || b0 >= nb) return;
     const int nh = kc - 1;
-    float acc = 0.f;
-    for (int t = 0; t < kc; ++t) {
-        const int i = b - nh + t;  // input index; negative: from the history (oldest first)
-        const float v = i >= 0 ? x[(size_t)i * channels + c] : hist[c * nh + nh + i];
-        acc += v * w[c * kc + t];
+    float wt[9], win[9];
+    for (int t = 0; t < kc; ++t) wt[t] = w[c * kc + t];
+    // window[0..nh) = the nh inputs before b0 (negative index: from the history, oldest first)
+    for (int t = 0; t < nh; ++t) {
+        const int i = b0 - nh + t;
+        win[t] = i >= 0 ? x[(size_t)i * channels + c] : hist[c * nh + nh + i];
     }
-    out[(size_t)b * channels + c] = acc / (1.f + __expf(-acc));
+    const int b1 = min(nb, b0 + 16);
+    for (int b = b0; b < b1; ++b) {
+        win[nh] = x[(size_t)b * channels + c];
+        float acc = 0.f;
+        for (int t = 0; t < kc; ++t) acc += win[t] * wt[t];
+        out[(size_t)b * channels + c] = acc / (1.f + __expf(-acc));
+        for (int t = 0; t < nh; ++t) win[t] = win[t + 1];
+    }
 }
 
 // The conv history after nb tokens: the last kc-1 inputs (with older history while nb < kc-1).
@@ -1649,7 +1658,8 @@ template <int D, int P, int R>
 __device__ __forceinline__ void gdn_rec2_body(const float* x, const float* beta, const float* alpha, const float* dt, const float* a,
                                               float* s, float* y, int nb, int nk, int nv) {
     constexpr int W = D / P, PAD = W + 4, THREADS = R * P;
-    __shared__ __align__(16) float qs[2][P * PAD], ks[2][P * PAD];
+    __shared__ __align__(16) float qs[2][P * PAD];
+    __shared__ __align__(16) float ks[2][P * PAD];
     const int h = blockIdx.x, tid = threadIdx.x, j = blockIdx.y * R + tid / P, part = tid % P;
     const int kh = h % nk, key_dim = nk * D, xs = 2 * key_dim + nv * D;
     float m[W];
@@ -1693,11 +1703,18 @@ __device__ __forceinline__ void gdn_rec2_body(const float* x, const float* beta,
         const float xa = al + dth;
         const float sp = xa > 20.f ? xa : log1pf(__expf(xa));
         const float decay = __expf(sp * ah);
-        const float* kk = ks[buf] + part * PAD;
-        const float* qq = qs[buf] + part * PAD;
+        // 16-byte reads: the shared-memory pipe, not the FMAs, limited the scalar version
+        const float4* kk = (const float4*)(ks[buf] + part * PAD);
+        const float4* qq = (const float4*)(qs[buf] + part * PAD);
         float d4[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-        for (int i = 0; i < W; ++i) d4[i & 3] += m[i] * kk[i];
+        for (int i = 0; i < W / 4; ++i) {
+            const float4 k4 = kk[i];
+            d4[0] += m[4 * i] * k4.x;
+            d4[1] += m[4 * i + 1] * k4.y;
+            d4[2] += m[4 * i + 2] * k4.z;
+            d4[3] += m[4 * i + 3] * k4.w;
+        }
         float dot = (d4[0] + d4[1]) + (d4[2] + d4[3]);
 #pragma unroll
         for (int o = 1; o < P; o <<= 1) dot += __shfl_xor_sync(0xffffffff, dot, o);
@@ -1706,9 +1723,16 @@ __device__ __forceinline__ void gdn_rec2_body(const float* x, const float* beta,
         const float delta = (v - dot) * bt;
         float o4[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-        for (int i = 0; i < W; ++i) {
-            m[i] = m[i] * decay + delta * kk[i];
-            o4[i & 3] += m[i] * qq[i];
+        for (int i = 0; i < W / 4; ++i) {
+            const float4 k4 = kk[i], q4 = qq[i];
+            m[4 * i] = m[4 * i] * decay + delta * k4.x;
+            m[4 * i + 1] = m[4 * i + 1] * decay + delta * k4.y;
+            m[4 * i + 2] = m[4 * i + 2] * decay + delta * k4.z;
+            m[4 * i + 3] = m[4 * i + 3] * decay + delta * k4.w;
+            o4[0] += m[4 * i] * q4.x;
+            o4[1] += m[4 * i + 1] * q4.y;
+            o4[2] += m[4 * i + 2] * q4.z;
+            o4[3] += m[4 * i + 3] * q4.w;
         }
         float out = (o4[0] + o4[1]) + (o4[2] + o4[3]);
 #pragma unroll

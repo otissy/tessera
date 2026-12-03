@@ -1213,7 +1213,7 @@ impl Graph for Cuda {
                 t.0
             };
             let a = Args::new().p(p.x).p(p.conv_hist).p(p.conv_w).p(tmp).i(p.nb as i32).i(channels as i32).i(p.kc as i32);
-            self.launch(conv, ((channels as u32).div_ceil(256), p.nb as u32), 256, a)?;
+            self.launch(conv, ((channels as u32).div_ceil(256), p.nb.div_ceil(16) as u32), 256, a)?;
             let a = Args::new().p(p.x).p(p.conv_hist).i(p.nb as i32).i(channels as i32).i(p.kc as i32);
             self.launch(hist, ((channels as u32).div_ceil(256), 1), 256, a)?;
             let rows = p.nb * 2 * p.nk;
