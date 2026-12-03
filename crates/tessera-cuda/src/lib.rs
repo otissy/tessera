@@ -392,7 +392,9 @@ impl Cuda {
             // int8 tensor cores (Ampere and newer): a third module; older GPUs can't load it
             let (mut mmq_quant, mut mmq) = (None, Vec::new());
             // opt-in until it beats the f16 tensor-core path (first version: single-buffered)
-            if !MMQ_PTX.trim().is_empty() && std::env::var_os("TESSERA_CUDA_MMQ").is_some() {
+            // on by default (TESSERA_CUDA_MMQ=0: off): from 65 tokens it beats unpacking to f16 (Qwen3-0.6B 512-token
+            // prompt: 7,550 vs 6,080 tok/s on an RTX 3050)
+            if !MMQ_PTX.trim().is_empty() && std::env::var("TESSERA_CUDA_MMQ").map_or(true, |v| v != "0") {
                 let src = std::ffi::CString::new(ptx_text("mmq", MMQ_PTX).into_owned()).map_err(|_| "PTX contains a zero byte")?;
                 let mut mm = std::ptr::null_mut();
                 if (api.cuModuleLoadData)(&mut mm, src.as_ptr() as *const c_void) == 0 {
