@@ -206,7 +206,77 @@ pub fn global() -> &'static Pool {
         // SAFETY: pools in GLOBAL are leaked, never freed
         return unsafe { &*p };
     }
-    init(cpus())
+    init(default_threads())
+}
+
+/// Threads to use when none are given: one per physical core. Hyper-threads of one core share its vector units,
+/// so a second thread adds little to these kernels, and one that spins while waiting slows the busy one
+/// (measured with `tessera kbench`: 8 threads beat 16 on an 8-core / 16-thread Ryzen for every format).
+/// TESSERA_THREADS overrides it.
+pub fn default_threads() -> usize {
+    use std::sync::OnceLock;
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        if let Some(n) = std::env::var("TESSERA_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0) {
+            return n;
+        }
+        physical_cores().filter(|&n| n > 0 && n <= cpus()).unwrap_or_else(cpus)
+    })
+}
+
+/// Number of physical cores, if the OS says.
+pub fn physical_cores() -> Option<usize> {
+    #[cfg(windows)]
+    {
+        // SYSTEM_LOGICAL_PROCESSOR_INFORMATION entries (32 bytes on 64-bit): mask, relationship, union
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetLogicalProcessorInformation(buf: *mut u8, len: *mut u32) -> i32;
+        }
+        const ENTRY: usize = std::mem::size_of::<usize>() + 4 + 4 + 16;
+        let mut len = 0u32;
+        // SAFETY: a null buffer asks for the size
+        unsafe { GetLogicalProcessorInformation(std::ptr::null_mut(), &mut len) };
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        // SAFETY: buf has len bytes
+        if unsafe { GetLogicalProcessorInformation(buf.as_mut_ptr(), &mut len) } == 0 {
+            return None;
+        }
+        let off = std::mem::size_of::<usize>();
+        // relationship 0 = RelationProcessorCore
+        let n = buf[..len as usize].chunks_exact(ENTRY).filter(|e| u32::from_le_bytes([e[off], e[off + 1], e[off + 2], e[off + 3]]) == 0).count();
+        (n > 0).then_some(n)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // unique (physical id, core id) pairs
+        let info = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+        let mut cores = std::collections::HashSet::new();
+        let (mut pkg, mut core) = (None, None);
+        for line in info.lines().chain(std::iter::once("")) {
+            if line.trim().is_empty() {
+                if let (Some(p), Some(c)) = (pkg.take(), core.take()) {
+                    cores.insert((p, c));
+                }
+                continue;
+            }
+            let mut kv = line.splitn(2, ':');
+            let (k, v) = (kv.next().unwrap_or("").trim(), kv.next().unwrap_or("").trim());
+            match k {
+                "physical id" => pkg = v.parse::<u32>().ok(),
+                "core id" => core = v.parse::<u32>().ok(),
+                _ => {}
+            }
+        }
+        (!cores.is_empty()).then_some(cores.len())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
 }
 
 /// A raw pointer that may be shared between pool tasks writing disjoint parts.

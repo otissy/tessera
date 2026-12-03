@@ -148,7 +148,7 @@ fn check(model: &str, prompt: &str, cont: &str) -> Result<(), String> {
     if full.len() <= p.len() || full[..p.len()] != p[..] {
         return Err("the continuation doesn't extend the prompt's tokens cleanly".into());
     }
-    let mut sess = Session::new(&model, full.len() + 1, std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let mut sess = Session::new(&model, full.len() + 1, tessera_cpu::pool::default_threads());
     let mut logits = sess.forward_batch(&p)?.to_vec();
     let (mut top1, mut worst, mut worst_gap, mut max_gap) = (0usize, 1usize, 0f32, 0f32);
     let n = full.len() - p.len();
@@ -173,7 +173,7 @@ fn check(model: &str, prompt: &str, cont: &str) -> Result<(), String> {
 /// Speed test like llama-bench: prompt processing (pp) and token generation (tg), tokens per second.
 fn bench(args: &[String]) -> Result<(), String> {
     let (mut pp, mut tg) = (128usize, 32usize);
-    let mut threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut threads = tessera_cpu::pool::default_threads();
     let mut threads_given = false;
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
@@ -265,7 +265,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let model_path = &args[0];
     let (mut n_predict, mut temp, mut top_k, mut top_p, mut seed) = (64usize, 0.0f32, 40usize, 0.95f32, 1u64);
     let mut ctx: Option<usize> = None;
-    let mut threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut threads = tessera_cpu::pool::default_threads();
     let mut threads_given = false;
     let mut prompt: Option<&str> = None;
     let mut show_prompt = true;
