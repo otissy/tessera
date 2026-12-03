@@ -391,7 +391,6 @@ impl Cuda {
             }
             // int8 tensor cores (Ampere and newer): a third module; older GPUs can't load it
             let (mut mmq_quant, mut mmq) = (None, Vec::new());
-            // opt-in until it beats the f16 tensor-core path (first version: single-buffered)
             // on by default (TESSERA_CUDA_MMQ=0: off): from 65 tokens it beats unpacking to f16 (Qwen3-0.6B 512-token
             // prompt: 7,550 vs 6,080 tok/s on an RTX 3050)
             if !MMQ_PTX.trim().is_empty() && std::env::var("TESSERA_CUDA_MMQ").map_or(true, |v| v != "0") {
@@ -407,6 +406,16 @@ impl Cuda {
                     for (ty, k) in [(GgmlType::Q8_0, "q8_0"), (GgmlType::Q4_0, "q4_0"), (GgmlType::Q4K, "q4_k"), (GgmlType::Q5K, "q5_k"), (GgmlType::Q6K, "q6_k")] {
                         if let Some(f) = g3(&format!("mmq_{k}")) {
                             mmq.push((ty, f));
+                        }
+                    }
+                    // one-pass prompt attention (same blocks and arguments as flash_tc), head sizes 64 and 128;
+                    // TESSERA_CUDA_FLASH1=1 keeps the two-pass kernel
+                    if std::env::var_os("TESSERA_CUDA_FLASH1").is_none() && std::env::var_os("TESSERA_CUDA_NO_FLASH_TC").is_none() {
+                        for hd in [64usize, 128] {
+                            if let Some(f) = g3(&format!("flash2_{hd}")) {
+                                flash_tc.retain(|(m, _)| *m != hd);
+                                flash_tc.push((hd, f));
+                            }
                         }
                     }
                 }
