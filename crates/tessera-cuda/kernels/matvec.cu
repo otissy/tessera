@@ -1603,27 +1603,36 @@ GDN_REC(256)
 
 
 // ---- the same layer for prompts: the tokens in parallel wherever they can be ----
-// Conv for every channel and every run of 16 tokens at once into `out`; the input stays (gdn_hist reads it
-// afterwards). Each thread slides a window over its run, so every input is read once (plus kc-1 before the run).
-extern "C" __global__ void gdn_conv_par(const float* x, const float* hist, const float* w, float* out, int nb, int channels, int kc) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x, b0 = blockIdx.y * 16;
-    if (c >= channels || b0 >= nb) return;
+// Conv for every (channel, token) at once into `out`, then the q and k heads L2-normalised (channels below qk_end;
+// d divides the block of 256, so a head is d/32 whole warps of it and never straddles the q/k | v boundary). The
+// input stays: gdn_hist reads it afterwards.
+extern "C" __global__ void __launch_bounds__(256) gdn_conv_par(const float* x, const float* hist, const float* w, float* out,
+                                                               int nb, int channels, int kc, int qk_end, int d, float eps) {
+    __shared__ float red[8];
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, b = blockIdx.y;
+    const bool live = c < channels;
     const int nh = kc - 1;
-    float wt[9], win[9];
-    for (int t = 0; t < kc; ++t) wt[t] = w[c * kc + t];
-    // window[0..nh) = the nh inputs before b0 (negative index: from the history, oldest first)
-    for (int t = 0; t < nh; ++t) {
-        const int i = b0 - nh + t;
-        win[t] = i >= 0 ? x[(size_t)i * channels + c] : hist[c * nh + nh + i];
+    float acc = 0.f;
+    if (live) {
+        for (int t = 0; t < kc; ++t) {
+            const int i = b - nh + t;  // input index; negative: from the history (oldest first)
+            const float v = i >= 0 ? x[(size_t)i * channels + c] : hist[c * nh + nh + i];
+            acc += v * w[c * kc + t];
+        }
     }
-    const int b1 = min(nb, b0 + 16);
-    for (int b = b0; b < b1; ++b) {
-        win[nh] = x[(size_t)b * channels + c];
-        float acc = 0.f;
-        for (int t = 0; t < kc; ++t) acc += win[t] * wt[t];
-        out[(size_t)b * channels + c] = acc / (1.f + __expf(-acc));
-        for (int t = 0; t < nh; ++t) win[t] = win[t + 1];
+    float val = live ? acc / (1.f + __expf(-acc)) : 0.f;
+    if ((int)(blockIdx.x * blockDim.x) < qk_end) {
+        float ss = val * val;
+        for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffff, ss, o);
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        if (lane == 0) red[warp] = ss;
+        __syncthreads();
+        const int wph = d / 32, w0 = (warp / wph) * wph;
+        float tot = 0.f;
+        for (int k = 0; k < wph; ++k) tot += red[w0 + k];
+        if (c < qk_end) val *= rsqrtf(tot + eps);
     }
+    if (live) out[(size_t)b * channels + c] = val;
 }
 
 // The conv history after nb tokens: the last kc-1 inputs (with older history while nb < kc-1).
@@ -1673,32 +1682,31 @@ __device__ __forceinline__ void gdn_rec2_body(const float* x, const float* beta,
         m[i + 3] = v4.w;
     }
     const float dth = dt[h], ah = a[h], scale = rsqrtf((float)D);
-    auto stage = [&](int b, int buf) {
-        const float* xb = x + (size_t)b * xs;
-        for (int i = tid; i < 2 * D; i += THREADS) {
-            const int k = i < D ? i : i - D;
-            const float v = i < D ? xb[kh * D + k] : xb[key_dim + kh * D + k];
-            if (i < D) qs[buf][(k / W) * PAD + k % W] = v;
-            else ks[buf][(k / W) * PAD + k % W] = v;
+    // 2*D q/k values per token and exactly one per thread (THREADS == 2*D for every instantiation)
+    static_assert(THREADS == 2 * D, "one q/k value per thread");
+    const int qk_i = tid < D ? tid : tid - D;
+    const int qk_off = tid < D ? kh * D + qk_i : key_dim + kh * D + qk_i;
+    float* qk_dst0 = (tid < D ? qs[0] : ks[0]) + (qk_i / W) * PAD + qk_i % W;
+    float* qk_dst1 = (tid < D ? qs[1] : ks[1]) + (qk_i / W) * PAD + qk_i % W;
+    auto load = [&](int b, float& qk, float& vv, float& bb, float& aa) {
+        if (b < nb) {
+            const float* xb = x + (size_t)b * xs;
+            qk = xb[qk_off];
+            vv = xb[2 * key_dim + h * D + j];
+            bb = beta[b * nv + h];
+            aa = alpha[b * nv + h];
         }
     };
-    float v = 0.f, be = 0.f, al = 0.f;
-    if (nb > 0) {
-        stage(0, 0);
-        v = x[2 * key_dim + h * D + j];
-        be = beta[h];
-        al = alpha[h];
-    }
+    float v = 0.f, be = 0.f, al = 0.f, qk0 = 0.f;
+    float qk1 = 0.f, v1 = 0.f, be1 = 0.f, al1 = 0.f;  // token b+1
+    float qk2 = 0.f, v2 = 0.f, be2 = 0.f, al2 = 0.f;  // token b+2
+    load(0, qk0, v, be, al);
+    load(1, qk1, v1, be1, al1);
+    *qk_dst0 = qk0;
     __syncthreads();
     for (int b = 0; b < nb; ++b) {
         const int buf = b & 1;
-        float v1 = 0.f, be1 = 0.f, al1 = 0.f;
-        if (b + 1 < nb) {
-            stage(b + 1, buf ^ 1);
-            v1 = x[(size_t)(b + 1) * xs + 2 * key_dim + h * D + j];
-            be1 = beta[(b + 1) * nv + h];
-            al1 = alpha[(b + 1) * nv + h];
-        }
+        load(b + 2, qk2, v2, be2, al2);
         const float bt = 1.f / (1.f + __expf(-be));
         const float xa = al + dth;
         const float sp = xa > 20.f ? xa : log1pf(__expf(xa));
@@ -1738,9 +1746,15 @@ __device__ __forceinline__ void gdn_rec2_body(const float* x, const float* beta,
 #pragma unroll
         for (int o = 1; o < P; o <<= 1) out += __shfl_xor_sync(0xffffffff, out, o);
         if (part == 0) y[(size_t)b * nv * D + h * D + j] = out * scale;
+        // token b+1's q/k into the other buffer (read by nobody since the last sync)
+        *(buf ? qk_dst0 : qk_dst1) = qk1;
         v = v1;
         be = be1;
         al = al1;
+        qk1 = qk2;
+        v1 = v2;
+        be1 = be2;
+        al1 = al2;
         __syncthreads();
     }
 #pragma unroll
