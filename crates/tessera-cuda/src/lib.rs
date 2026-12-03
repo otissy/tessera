@@ -147,7 +147,8 @@ pub struct Cuda {
     ctx: CuContext,
     /// all kernels go to this stream (so they can be recorded)
     stream: *mut c_void,
-    replay: Mutex<Replay>,
+    /// recordings by slot (key >> 16: session and segment of the pass)
+    replay: Mutex<std::collections::HashMap<u64, Replay>>,
     graphs: bool,
     /// device int with the current position (read by the _p kernels), the value last written (-1: none)
     pos_dev: CuDevPtr,
@@ -488,7 +489,7 @@ impl Cuda {
                 api,
                 ctx,
                 stream,
-                replay: Mutex::new(Replay { exec: std::ptr::null_mut(), key: None, moved: 0 }),
+                replay: Mutex::new(std::collections::HashMap::new()),
                 graphs: std::env::var_os("TESSERA_CUDA_NO_GRAPHS").is_none() && prof.is_none(),
                 pos_dev,
                 cnt_dev,
@@ -1236,12 +1237,17 @@ impl Graph for Cuda {
         if !self.graphs {
             return Ok(false);
         }
-        let r = self.replay.lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.replay.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(r) = map.get(&(key >> 16)) else { return Ok(false) };
         if r.exec.is_null() || r.key != Some(key) || r.moved != self.moved.load(Ordering::Relaxed) {
             return Ok(false);
         }
         self.current()?;
         self.check(unsafe { (self.api.cuGraphLaunch)(r.exec, self.stream) }, "cuGraphLaunch")?;
+        // what the host remembers about 8-bit copies in the scratch is not what the replay left there
+        *self.q8_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.q8_y.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.mmq_src.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Ok(true)
     }
 
@@ -1271,7 +1277,16 @@ impl Cuda {
         }
         let mut graph = std::ptr::null_mut();
         self.check(unsafe { (self.api.cuStreamEndCapture)(self.stream, &mut graph) }, "cuStreamEndCapture")?;
-        let mut r = self.replay.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.replay.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 512 && !map.contains_key(&(key >> 16)) {
+            // many shapes seen: start over rather than grow without bound
+            for (_, r) in map.drain() {
+                if !r.exec.is_null() {
+                    unsafe { (self.api.cuGraphExecDestroy)(r.exec) };
+                }
+            }
+        }
+        let r = map.entry(key >> 16).or_insert(Replay { exec: std::ptr::null_mut(), key: None, moved: 0 });
         unsafe {
             // same shape as last time (the usual case while generating): just update the parameters
             let mut info = [0u64; 3];

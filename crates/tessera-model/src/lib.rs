@@ -1123,7 +1123,8 @@ impl<'m> Session<'m> {
         // replays the recording (positions are read from GPU memory). The first pass of a session runs directly so
         // scratch buffers get sized outside a recording.
         let record = self.pos > 0 && !gm.layers.iter().any(|l| l.cpu_ffn);
-        let key = s.id << 16 | nb as u64;
+        // recording key: session, segment (0 = the whole pass), tokens
+        let key = s.id << 24 | nb as u64;
         if !(record && gr.replay(key)?) {
             if record {
                 gr.begin()?;
@@ -1164,115 +1165,130 @@ impl<'m> Session<'m> {
         // the residual add that ends a layer is done together with the next norm
         let mut pending_add = false;
         for (l, (layer, gl)) in m.layers.iter().zip(&gm.layers).enumerate() {
-            if pending_add {
-                gr.add_rms_norm(s.x, s.o, gl.attn_norm, s.xn, ne, nb, eps)?;
-            } else {
-                gr.rms_norm(s.x, gl.attn_norm, s.xn, ne, nb, eps)?;
-            }
-            let d3 = |t: &TRef| (t.dev.expect("on the GPU"), t.ty, t.rows);
-            if let (Some(gd), Some(ggl)) = (&layer.gdn, &gl.gdn) {
-                // gated delta-net layer: products, then conv + delta rule + gated norm, then the output product
-                let (b, (hb, sb)) = (s.gdn_bufs.as_ref().ok_or("no delta-net buffers")?, s.gdn[l].ok_or("no delta-net state")?);
-                let ss = hp.ssm.ok_or("no delta-net sizes")?;
-                if !gr.matmul3([d3(&gd.qkv), d3(&gd.z), d3(&gd.beta)], ne, s.xn, [b.x, b.z, b.beta], nb)? {
-                    mm(gd.qkv, s.xn, b.x)?;
-                    mm(gd.z, s.xn, b.z)?;
-                    mm(gd.beta, s.xn, b.beta)?;
+            // a layer that hands its experts to the CPU splits the pass: its GPU part (up to the FFN norm) is
+            // recorded once per shape and replayed after that, one launch instead of a dozen
+            let seg = (gl.cpu_ffn && pos0 > 0 && l < 255).then(|| s.id << 24 | (l as u64 + 1) << 16 | nb as u64);
+            let replayed = match seg {
+                Some(k) => gr.replay(k)?,
+                None => false,
+            };
+            if !replayed {
+                if seg.is_some() {
+                    gr.begin()?;
                 }
-                mm(gd.alpha, s.xn, b.alpha)?;
-                gr.gdn(&GdnPass {
-                    x: b.x,
-                    z: b.z,
-                    beta: b.beta,
-                    alpha: b.alpha,
-                    conv_w: ggl.conv_w,
-                    conv_hist: hb,
-                    dt: ggl.dt,
-                    a: ggl.a,
-                    norm: ggl.norm,
-                    state: sb,
-                    y: b.y,
-                    nb,
-                    d: ss.d_state,
-                    nk: ss.n_group,
-                    nv: ss.dt_rank,
-                    kc: ss.d_conv,
-                    eps,
-                })?;
-                mm(gd.out, b.y, s.o)?;
-            } else {
-            if layer.gate_q {
-                let b = s.gdn_bufs.as_ref().ok_or("no gated-query buffers")?;
-                if !gr.matmul3([d3(&layer.wq), d3(&layer.wk), d3(&layer.wv)], ne, s.xn, [b.qg, s.k, s.v], nb)? {
-                    mm(layer.wq, s.xn, b.qg)?;
+                if pending_add {
+                    gr.add_rms_norm(s.x, s.o, gl.attn_norm, s.xn, ne, nb, eps)?;
+                } else {
+                    gr.rms_norm(s.x, gl.attn_norm, s.xn, ne, nb, eps)?;
+                }
+                let d3 = |t: &TRef| (t.dev.expect("on the GPU"), t.ty, t.rows);
+                if let (Some(gd), Some(ggl)) = (&layer.gdn, &gl.gdn) {
+                    // gated delta-net layer: products, then conv + delta rule + gated norm, then the output product
+                    let (b, (hb, sb)) = (s.gdn_bufs.as_ref().ok_or("no delta-net buffers")?, s.gdn[l].ok_or("no delta-net state")?);
+                    let ss = hp.ssm.ok_or("no delta-net sizes")?;
+                    if !gr.matmul3([d3(&gd.qkv), d3(&gd.z), d3(&gd.beta)], ne, s.xn, [b.x, b.z, b.beta], nb)? {
+                        mm(gd.qkv, s.xn, b.x)?;
+                        mm(gd.z, s.xn, b.z)?;
+                        mm(gd.beta, s.xn, b.beta)?;
+                    }
+                    mm(gd.alpha, s.xn, b.alpha)?;
+                    gr.gdn(&GdnPass {
+                        x: b.x,
+                        z: b.z,
+                        beta: b.beta,
+                        alpha: b.alpha,
+                        conv_w: ggl.conv_w,
+                        conv_hist: hb,
+                        dt: ggl.dt,
+                        a: ggl.a,
+                        norm: ggl.norm,
+                        state: sb,
+                        y: b.y,
+                        nb,
+                        d: ss.d_state,
+                        nk: ss.n_group,
+                        nv: ss.dt_rank,
+                        kc: ss.d_conv,
+                        eps,
+                    })?;
+                    mm(gd.out, b.y, s.o)?;
+                } else {
+                if layer.gate_q {
+                    let b = s.gdn_bufs.as_ref().ok_or("no gated-query buffers")?;
+                    if !gr.matmul3([d3(&layer.wq), d3(&layer.wk), d3(&layer.wv)], ne, s.xn, [b.qg, s.k, s.v], nb)? {
+                        mm(layer.wq, s.xn, b.qg)?;
+                        mm(layer.wk, s.xn, s.k)?;
+                        mm(layer.wv, s.xn, s.v)?;
+                    }
+                    gr.split_gate(b.qg, s.q, b.gate, nb * hp.n_head, hd)?;
+                } else if !gr.matmul3([d3(&layer.wq), d3(&layer.wk), d3(&layer.wv)], ne, s.xn, [s.q, s.k, s.v], nb)? {
+                    mm(layer.wq, s.xn, s.q)?;
                     mm(layer.wk, s.xn, s.k)?;
                     mm(layer.wv, s.xn, s.v)?;
                 }
-                gr.split_gate(b.qg, s.q, b.gate, nb * hp.n_head, hd)?;
-            } else if !gr.matmul3([d3(&layer.wq), d3(&layer.wk), d3(&layer.wv)], ne, s.xn, [s.q, s.k, s.v], nb)? {
-                mm(layer.wq, s.xn, s.q)?;
-                mm(layer.wk, s.xn, s.k)?;
-                mm(layer.wv, s.xn, s.v)?;
+                let (base, pscale) = if layer.swa { (hp.rope_base_swa, 1.0) } else { (hp.rope_base, hp.rope_pos_scale) };
+                let post = QkvPost {
+                    q: s.q,
+                    k: s.k,
+                    v: s.v,
+                    kc: s.kc[l],
+                    vc: s.vc[l],
+                    bq: gl.bq,
+                    bk: gl.bk,
+                    bv: gl.bv,
+                    q_norm: gl.q_norm,
+                    k_norm: gl.k_norm,
+                    nb,
+                    n_head: hp.n_head,
+                    n_kv: hp.n_head_kv,
+                    hd,
+                    n_dims: if layer.rope { hp.rope_dims } else { 0 },
+                    pos0,
+                    pscale,
+                    base,
+                    ff: gm.rope_freqs,
+                    neox,
+                    mscale: hp.rope_mscale,
+                    eps,
+                };
+                if !gr.qkv_post(&post)? {
+                    if let Some(b) = gl.bq {
+                        gr.add_bias(s.q, b, q_dim, nb * q_dim)?;
+                    }
+                    if let Some(b) = gl.bk {
+                        gr.add_bias(s.k, b, kv_dim, nb * kv_dim)?;
+                    }
+                    if let Some(b) = gl.bv {
+                        gr.add_bias(s.v, b, kv_dim, nb * kv_dim)?;
+                    }
+                    if let Some(w) = gl.q_norm {
+                        gr.rms_norm(s.q, w, s.q, hd, nb * hp.n_head, eps)?;
+                    }
+                    if let Some(w) = gl.k_norm {
+                        gr.rms_norm(s.k, w, s.k, hd, nb * hp.n_head_kv, eps)?;
+                    }
+                    if layer.rope {
+                        gr.rope(s.q, nb, hp.n_head, hd, hp.rope_dims, pos0, pscale, base, gm.rope_freqs, neox, hp.rope_mscale)?;
+                        gr.rope(s.k, nb, hp.n_head_kv, hd, hp.rope_dims, pos0, pscale, base, gm.rope_freqs, neox, hp.rope_mscale)?;
+                    }
+                    gr.store_kv(s.k, s.kc[l], kv_dim, pos0, nb * kv_dim)?;
+                    gr.store_kv(s.v, s.vc[l], kv_dim, pos0, nb * kv_dim)?;
+                }
+                let window = if layer.swa { hp.window.unwrap_or(0) } else { 0 };
+                gr.attention(s.q, s.kc[l], s.vc[l], s.att, s.scratch, nb, hp.n_head, group, hd, kv_dim, pos0, window, m.attn_scale, self.n_ctx)?;
+                if layer.gate_q {
+                    gr.mul_sigmoid(s.att, s.gdn_bufs.as_ref().ok_or("no gated-query buffers")?.gate, nb * q_dim)?;
+                }
+                mm(layer.wo, s.att, s.o)?;
+                }
+                if let Some(w) = gl.attn_post {
+                    gr.rms_norm(s.o, w, s.o, ne, nb, eps)?;
+                }
+                gr.add_rms_norm(s.x, s.o, gl.ffn_norm, s.xn, ne, nb, eps)?;
+                if let Some(k) = seg {
+                    gr.end(k)?;
+                }
             }
-            let (base, pscale) = if layer.swa { (hp.rope_base_swa, 1.0) } else { (hp.rope_base, hp.rope_pos_scale) };
-            let post = QkvPost {
-                q: s.q,
-                k: s.k,
-                v: s.v,
-                kc: s.kc[l],
-                vc: s.vc[l],
-                bq: gl.bq,
-                bk: gl.bk,
-                bv: gl.bv,
-                q_norm: gl.q_norm,
-                k_norm: gl.k_norm,
-                nb,
-                n_head: hp.n_head,
-                n_kv: hp.n_head_kv,
-                hd,
-                n_dims: if layer.rope { hp.rope_dims } else { 0 },
-                pos0,
-                pscale,
-                base,
-                ff: gm.rope_freqs,
-                neox,
-                mscale: hp.rope_mscale,
-                eps,
-            };
-            if !gr.qkv_post(&post)? {
-                if let Some(b) = gl.bq {
-                    gr.add_bias(s.q, b, q_dim, nb * q_dim)?;
-                }
-                if let Some(b) = gl.bk {
-                    gr.add_bias(s.k, b, kv_dim, nb * kv_dim)?;
-                }
-                if let Some(b) = gl.bv {
-                    gr.add_bias(s.v, b, kv_dim, nb * kv_dim)?;
-                }
-                if let Some(w) = gl.q_norm {
-                    gr.rms_norm(s.q, w, s.q, hd, nb * hp.n_head, eps)?;
-                }
-                if let Some(w) = gl.k_norm {
-                    gr.rms_norm(s.k, w, s.k, hd, nb * hp.n_head_kv, eps)?;
-                }
-                if layer.rope {
-                    gr.rope(s.q, nb, hp.n_head, hd, hp.rope_dims, pos0, pscale, base, gm.rope_freqs, neox, hp.rope_mscale)?;
-                    gr.rope(s.k, nb, hp.n_head_kv, hd, hp.rope_dims, pos0, pscale, base, gm.rope_freqs, neox, hp.rope_mscale)?;
-                }
-                gr.store_kv(s.k, s.kc[l], kv_dim, pos0, nb * kv_dim)?;
-                gr.store_kv(s.v, s.vc[l], kv_dim, pos0, nb * kv_dim)?;
-            }
-            let window = if layer.swa { hp.window.unwrap_or(0) } else { 0 };
-            gr.attention(s.q, s.kc[l], s.vc[l], s.att, s.scratch, nb, hp.n_head, group, hd, kv_dim, pos0, window, m.attn_scale, self.n_ctx)?;
-            if layer.gate_q {
-                gr.mul_sigmoid(s.att, s.gdn_bufs.as_ref().ok_or("no gated-query buffers")?.gate, nb * q_dim)?;
-            }
-            mm(layer.wo, s.att, s.o)?;
-            }
-            if let Some(w) = gl.attn_post {
-                gr.rms_norm(s.o, w, s.o, ne, nb, eps)?;
-            }
-            gr.add_rms_norm(s.x, s.o, gl.ffn_norm, s.xn, ne, nb, eps)?;
             let dev = |t: &TRef| (t.dev.expect("on the GPU"), t.ty);
             match &layer.ffn {
                 Ffn::Dense { gate, up, down } => {
