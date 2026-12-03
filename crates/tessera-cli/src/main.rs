@@ -127,6 +127,17 @@ fn kbench(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Threads for the prompt and for generating: the tuned ones, else the given count for both, else (model on the
+/// CPU) every logical CPU for prompts (compute-bound: the second hyper-thread of a core helps, Qwen3-0.6B 128-token
+/// prompt 500 vs 416 tok/s on a Ryzen 5800H) and one per physical core for generating (bandwidth-bound: it doesn't).
+fn phase_threads(model: &Model, tuned: Option<&tune::Tuned>, threads: usize, given: bool) -> (usize, usize) {
+    match tuned {
+        Some(t) => (t.threads_pp, t.threads_tg),
+        None if !given && model.gpu_summary().is_none() => (tessera_cpu::pool::cpus().max(threads), threads),
+        None => (threads, threads),
+    }
+}
+
 /// Feed `prompt` + `continuation` (text another engine generated greedily) and report, for every continuation
 /// token, where it ranks in Tessera's own prediction. Rank 1 everywhere = same greedy text; rank 2 with a tiny
 /// probability gap = a near-tie that rounding can flip either way.
@@ -191,7 +202,11 @@ fn bench(args: &[String]) -> Result<(), String> {
     }
     let model = open_model(&args[0])?;
     let tuned = if threads_given { None } else { tune::load(Path::new(&args[0])) };
-    let mut sess = Session::new(&model, pp + tg + 1, tuned.map_or(threads, |t| t.threads_pp));
+    let (pp_threads, tg_threads) = phase_threads(&model, tuned.as_ref(), threads, threads_given);
+    let mut sess = Session::new(&model, pp + tg + 1, pp_threads);
+    if tessera_cpu::pool::global().threads() != pp_threads {
+        tessera_cpu::pool::resize(pp_threads);
+    }
     if let Some(t) = &tuned {
         tune::apply(&mut sess, t);
     }
@@ -213,10 +228,8 @@ fn bench(args: &[String]) -> Result<(), String> {
         eprint!("prompt:
 {gr}");
     }
-    if let Some(tu) = &tuned {
-        if tessera_cpu::pool::global().threads() != tu.threads_tg {
-            tessera_cpu::pool::resize(tu.threads_tg);
-        }
+    if tessera_cpu::pool::global().threads() != tg_threads {
+        tessera_cpu::pool::resize(tg_threads);
     }
     let t = Instant::now();
     let mut next = 1u32;
@@ -303,8 +316,11 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     let n_ctx = ctx.unwrap_or(ids.len() + n_predict).min(model.hp.ctx_train.max(ids.len() + 1));
     let tuned = if threads_given { None } else { tune::load(Path::new(model_path)) };
-    let (pp_threads, tg_threads) = tuned.map_or((threads, threads), |t| (t.threads_pp, t.threads_tg));
+    let (pp_threads, tg_threads) = phase_threads(&model, tuned.as_ref(), threads, threads_given);
     let mut sess = Session::new(&model, n_ctx, pp_threads);
+    if tessera_cpu::pool::global().threads() != pp_threads {
+        tessera_cpu::pool::resize(pp_threads);
+    }
     if let Some(t) = &tuned {
         tune::apply(&mut sess, t);
         eprintln!("tessera: tuned settings: {} threads for prompts, {} for generating, batch {}", t.threads_pp, t.threads_tg, t.batch);
