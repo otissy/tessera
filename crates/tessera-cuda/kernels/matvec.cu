@@ -1648,7 +1648,7 @@ extern "C" __global__ void gdn_qknorm(float* x, int nb, int nk, int d, int xs, f
 template <int D, int P, int R>
 __device__ __forceinline__ void gdn_rec2_body(const float* x, const float* beta, const float* alpha, const float* dt, const float* a,
                                               float* s, float* y, int nb, int nk, int nv) {
-    constexpr int W = D / P, PAD = W + 4, NT = R * P;
+    constexpr int W = D / P, PAD = W + 4, THREADS = R * P;
     __shared__ __align__(16) float qs[2][P * PAD], ks[2][P * PAD];
     const int h = blockIdx.x, tid = threadIdx.x, j = blockIdx.y * R + tid / P, part = tid % P;
     const int kh = h % nk, key_dim = nk * D, xs = 2 * key_dim + nv * D;
@@ -1665,7 +1665,7 @@ __device__ __forceinline__ void gdn_rec2_body(const float* x, const float* beta,
     const float dth = dt[h], ah = a[h], scale = rsqrtf((float)D);
     auto stage = [&](int b, int buf) {
         const float* xb = x + (size_t)b * xs;
-        for (int i = tid; i < 2 * D; i += NT) {
+        for (int i = tid; i < 2 * D; i += THREADS) {
             const int k = i < D ? i : i - D;
             const float v = i < D ? xb[kh * D + k] : xb[key_dim + kh * D + k];
             if (i < D) qs[buf][(k / W) * PAD + k % W] = v;
