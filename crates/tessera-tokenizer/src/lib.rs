@@ -42,6 +42,9 @@ pub enum Kind {
     Spm,
     /// Byte-level BPE ("gpt2" in GGUF).
     Bpe(Pre),
+    /// SentencePiece-style BPE ("gemma4"): spaces become `▁`, merges run on raw UTF-8 between newline runs, unknown
+    /// pieces fall back to `<0xNN>` byte tokens (llama.cpp's LLAMA_VOCAB_PRE_TYPE_GEMMA4).
+    SpmBpe,
 }
 
 pub struct Tokenizer {
@@ -110,10 +113,11 @@ impl Tokenizer {
                 });
                 Kind::Bpe(pre)
             }
-            other => return Err(format!("tokenizer type \"{other}\" is not supported yet (supported: llama, gpt2)")),
+            "gemma4" => Kind::SpmBpe,
+            other => return Err(format!("tokenizer type \"{other}\" is not supported yet (supported: llama, gpt2, gemma4)")),
         };
         let mut merges = HashMap::new();
-        if let Kind::Bpe(_) = kind {
+        if matches!(kind, Kind::Bpe(_) | Kind::SpmBpe) {
             if let Some(list) = g.get("tokenizer.ggml.merges").and_then(Value::as_array) {
                 for (rank, m) in list.iter().enumerate() {
                     let Some((a, b)) = m.as_str().and_then(|s| s.split_once(' ')) else { continue };
@@ -144,7 +148,8 @@ impl Tokenizer {
         }
         Ok(Tokenizer {
             kind,
-            add_bos: flag("tokenizer.ggml.add_bos_token", is_spm),
+            // llama.cpp forces BOS on for Gemma 4
+            add_bos: kind == Kind::SpmBpe || flag("tokenizer.ggml.add_bos_token", is_spm),
             add_eos: flag("tokenizer.ggml.add_eos_token", false),
             add_space_prefix: flag("tokenizer.ggml.add_space_prefix", true),
             tokens,
@@ -204,6 +209,21 @@ impl Tokenizer {
                         Kind::Bpe(pre) => {
                             for word in pretok::split(pre, s) {
                                 self.bpe_word(pre, word, &mut out);
+                            }
+                        }
+                        Kind::SpmBpe => {
+                            let t = s.replace(' ', "\u{2581}");
+                            // runs of newlines and runs of everything else
+                            let mut start = 0;
+                            let b = t.as_bytes();
+                            while start < b.len() {
+                                let nl = b[start] == b'\n';
+                                let mut end = start + 1;
+                                while end < b.len() && (b[end] == b'\n') == nl {
+                                    end += 1;
+                                }
+                                self.spm_bpe_word(&t[start..end], nl, &mut out);
+                                start = end;
                             }
                         }
                     }
@@ -320,18 +340,59 @@ impl Tokenizer {
         out.extend(sym);
     }
 
+    /// SentencePiece-style BPE for one run: a newline run that is a token stays whole; otherwise characters merge by
+    /// rank (leftmost on ties) and each final piece is its token or its `<0xNN>` bytes.
+    fn spm_bpe_word(&self, word: &str, newlines: bool, out: &mut Vec<u32>) {
+        if newlines {
+            if let Some(&id) = self.by_text.get(word) {
+                out.push(id);
+                return;
+            }
+        }
+        // symbols: byte ranges of word, with their token id when the text is a token
+        let mut sym: Vec<(usize, usize, Option<u32>)> =
+            word.char_indices().map(|(i, c)| (i, i + c.len_utf8(), self.by_text.get(&word[i..i + c.len_utf8()]).copied())).collect();
+        loop {
+            let mut best: Option<(usize, u32, u32)> = None;
+            for i in 0..sym.len().saturating_sub(1) {
+                if let (Some(a), Some(b)) = (sym[i].2, sym[i + 1].2) {
+                    if let Some(&(rank, merged)) = self.merges.get(&(a, b)) {
+                        if best.map_or(true, |(_, r, _)| rank < r) {
+                            best = Some((i, rank, merged));
+                        }
+                    }
+                }
+            }
+            let Some((i, _, merged)) = best else { break };
+            sym[i] = (sym[i].0, sym[i + 1].1, Some(merged));
+            sym.remove(i + 1);
+        }
+        for (a, b, id) in sym {
+            match id {
+                Some(id) => out.push(id),
+                None => {
+                    for byte in word[a..b].bytes() {
+                        if let Some(id) = self.byte_tokens[byte as usize] {
+                            out.push(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// The bytes token `id` stands for (control tokens give nothing unless `special`).
     pub fn piece(&self, id: u32, special: bool) -> Vec<u8> {
         let Some(text) = self.tokens.get(id as usize) else { return Vec::new() };
         match self.types[id as usize] {
             TokenType::Control | TokenType::Unknown | TokenType::Unused if !special => Vec::new(),
             TokenType::UserDefined | TokenType::Control | TokenType::Unknown | TokenType::Unused => text.as_bytes().to_vec(),
-            TokenType::Byte if self.kind == Kind::Spm => {
+            TokenType::Byte if matches!(self.kind, Kind::Spm | Kind::SpmBpe) => {
                 let hex = text.strip_prefix("<0x").and_then(|t| t.strip_suffix('>'));
                 hex.and_then(|h| u8::from_str_radix(h, 16).ok()).map(|b| vec![b]).unwrap_or_default()
             }
             _ => match self.kind {
-                Kind::Spm => text.replace('\u{2581}', " ").into_bytes(),
+                Kind::Spm | Kind::SpmBpe => text.replace('\u{2581}', " ").into_bytes(),
                 Kind::Bpe(_) => text.chars().filter_map(pretok::char_byte).collect(),
             },
         }
