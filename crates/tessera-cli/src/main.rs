@@ -20,6 +20,7 @@ const USAGE: &str = "usage:
   tessera bench    <model.gguf> [-p prompt_tokens] [-n gen_tokens] [--threads n]
   tessera tune     <model.gguf> [--quick]   (try setups on this machine, remember the fastest)
   tessera check    <model.gguf> <prompt> <continuation>   (how Tessera ranks each token of another engine's text)
+  tessera kbench   [--threads n]   (CPU kernel speed per weight format, no model needed)
   tessera run      <model.gguf> [-n tokens] [--temp t] [--top-k k] [--top-p p] [--seed s] [--ctx n] [--threads n] [--no-display-prompt] <prompt>";
 
 fn main() -> ExitCode {
@@ -31,6 +32,7 @@ fn main() -> ExitCode {
         Some("bench") if args.len() >= 2 => bench(&args[1..]),
         Some("check") if args.len() == 4 => check(&args[1], &args[2], &args[3]),
         Some("tune") if args.len() >= 2 => tune::run(&args[1..]),
+        Some("kbench") => kbench(&args[1..]),
         Some("--version") | Some("-V") => {
             println!("tessera {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -47,6 +49,82 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// CPU kernel speed per weight format on random weights (sane scales): 2048 x 2048 matrices, cycled through
+/// ~128 MB so they come from RAM like a model's weights do. Columns: one thread and one activation (the kernel
+/// alone), all threads with 1 activation (decoding) and with 8 (prompts), in GB of weights per second.
+fn kbench(args: &[String]) -> Result<(), String> {
+    use tessera_cpu::{ops, pool, qdot};
+    use GgmlType as T;
+    if let Some(i) = args.iter().position(|a| a == "--threads") {
+        let n = args.get(i + 1).and_then(|v| v.parse().ok()).ok_or("--threads needs a number")?;
+        pool::init(n);
+    }
+    let (rows, cols) = (2048usize, 2048usize);
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mk = |rnd: &mut dyn FnMut() -> u64| -> Vec<f32> { (0..cols).map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0).collect() };
+    let acts: Vec<qdot::Act> = (0..8).map(|_| qdot::Act::new(&mk(&mut rnd))).collect();
+    let refs1: Vec<&qdot::Act> = acts[..1].iter().collect();
+    let refs8: Vec<&qdot::Act> = acts.iter().collect();
+    let threads = pool::global().threads();
+    println!("{:<8} {:>9} {:>14} {:>14} {:>14}", "format", "bits/w", "1 thread", format!("{threads} thr, 1 tok"), format!("{threads} thr, 8 tok"));
+    for ty in [T::Q4_0, T::Q8_0, T::Q4K, T::Q5K, T::Q6K, T::Iq4Xs, T::Iq2Xxs, T::Iq2Xs, T::Iq2S, T::Iq3Xxs, T::Iq3S, T::Iq1S] {
+        let ts = ty.type_size() as usize;
+        let row_bytes = ty.bytes_for(cols as u64).ok_or("row size")? as usize;
+        let mat = rows * row_bytes;
+        let n_mat = ((128usize << 20) / mat).max(2);
+        let mut w: Vec<u8> = (0..n_mat * mat).map(|_| rnd() as u8).collect();
+        // f16 scales: small and positive, like real weights (no NaN/inf, no denormal sums)
+        let f16_at: &[usize] = match ty {
+            T::Q4K | T::Q5K => &[0, 2],
+            T::Q6K => &[208],
+            _ => &[0],
+        };
+        for blk in w.chunks_exact_mut(ts) {
+            for &o in f16_at {
+                blk[o] = 0x00;
+                blk[o + 1] = 0x20;
+            }
+        }
+        let mats: Vec<ops::QMatrix> = w.chunks_exact(mat).map(|c| ops::QMatrix::new(ty, rows, cols, c)).collect::<Option<_>>().ok_or("matrix")?;
+        let gbs = |secs: f64, n: usize| (n * mat) as f64 / secs / 1e9;
+        // one thread, one activation
+        let mut out = [0f32; 8];
+        let mut sink = 0f32;
+        let t = Instant::now();
+        for m in &mats {
+            for r in 0..rows {
+                m.row_dots(r, &refs1, &mut out[..1]);
+                sink += out[0];
+            }
+        }
+        let one = gbs(t.elapsed().as_secs_f64(), mats.len());
+        // all threads, 1 and 8 activations, 3 passes over the matrices
+        let mut y = vec![0f32; rows * 8];
+        let t = Instant::now();
+        for _ in 0..3 {
+            for m in &mats {
+                ops::matmul_refs(m, &refs1, &mut y[..rows]);
+            }
+        }
+        let all1 = gbs(t.elapsed().as_secs_f64(), 3 * mats.len());
+        let t = Instant::now();
+        for m in &mats {
+            ops::matmul_refs(m, &refs8, &mut y);
+        }
+        let all8 = gbs(t.elapsed().as_secs_f64(), mats.len());
+        sink += y[0];
+        println!("{:<8} {:>9.2} {:>9.1} GB/s {:>9.1} GB/s {:>9.1} GB/s", ty.name(), ty.bits_per_weight(), one, all1, all8);
+        std::hint::black_box(sink);
+    }
+    Ok(())
 }
 
 /// Feed `prompt` + `continuation` (text another engine generated greedily) and report, for every continuation
