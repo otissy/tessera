@@ -276,7 +276,21 @@ impl Model {
         if let Some(g) = gpu {
             m.place(g)?;
         }
+        m.prefault();
         Ok(m)
+    }
+
+    /// Map every page of the weights now when they fit in free RAM with room to spare (TESSERA_NO_PREFAULT=1:
+    /// don't). Without it, generating with Qwen3.6-35B-A3B took ~8,000 page faults per token on Windows (+40 ms).
+    /// Models bigger than that stay paged in on demand (no thrashing).
+    fn prefault(&self) {
+        if std::env::var_os("TESSERA_NO_PREFAULT").is_some() {
+            return;
+        }
+        let len = self.map.len() as u64;
+        if mmap::available_ram().is_some_and(|free| len <= free / 4 * 3) {
+            self.map.prefault(self.gguf.data_offset as usize, self.map.len());
+        }
     }
 
     fn load(path: impl AsRef<Path>) -> Result<Model> {

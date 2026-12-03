@@ -93,6 +93,73 @@ impl Mmap {
     fn map(_file: &File, _len: usize) -> io::Result<Mmap> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "memory mapping is not available on this system"))
     }
+
+    /// Touch one byte of every page in [start, end), on all threads, so later reads find the pages mapped: the
+    /// first read of a mapped page is a page fault (microseconds on Windows even when the file is cached), and a
+    /// mixture-of-experts model meets thousands of new expert pages per token.
+    pub fn prefault(&self, start: usize, end: usize) {
+        const PAGE: usize = 4096;
+        const CHUNK: usize = 32 << 20;
+        let end = end.min(self.len);
+        if start >= end {
+            return;
+        }
+        let base = self.ptr as usize;
+        // own short-lived threads: the shared pool may not exist yet, and starting it here would fix its size
+        let n = (end - start).div_ceil(CHUNK);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            for _ in 0..tessera_cpu::pool::default_threads().min(n) {
+                sc.spawn(|| loop {
+                    let t = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if t >= n {
+                        break;
+                    }
+                    let (a, b) = (start + t * CHUNK, (start + (t + 1) * CHUNK).min(end));
+                    let mut acc = 0u8;
+                    let mut o = a;
+                    while o < b {
+                        // SAFETY: o is inside the mapping
+                        acc ^= unsafe { std::ptr::read_volatile((base + o) as *const u8) };
+                        o = (o / PAGE + 1) * PAGE;
+                    }
+                    std::hint::black_box(acc);
+                });
+            }
+        });
+    }
+}
+
+/// Physical memory free for use (including the OS file cache), if the OS says.
+pub fn available_ram() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            length: u32,
+            load: u32,
+            total_phys: u64,
+            avail_phys: u64,
+            rest: [u64; 5],
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalMemoryStatusEx(s: *mut MemoryStatusEx) -> i32;
+        }
+        let mut s = MemoryStatusEx { length: std::mem::size_of::<MemoryStatusEx>() as u32, load: 0, total_phys: 0, avail_phys: 0, rest: [0; 5] };
+        // SAFETY: length set as the API requires
+        (unsafe { GlobalMemoryStatusEx(&mut s) } != 0).then_some(s.avail_phys)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
+        line.split_whitespace().nth(1)?.parse::<u64>().ok().map(|kb| kb * 1024)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
 }
 
 impl Drop for Mmap {
