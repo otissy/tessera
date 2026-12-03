@@ -25,6 +25,7 @@ jobs:
           - { arch: olmo2, url: "allenai/OLMo-2-0425-1B-Instruct-GGUF/resolve/main/OLMo-2-0425-1B-Instruct-Q4_K_M.gguf" }
           - { arch: smollm3, url: "ggml-org/SmolLM3-3B-GGUF/resolve/main/SmolLM3-Q4_K_M.gguf" }
           - { arch: qwen35, url: "ggml-org/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q8_0.gguf" }
+          - { arch: gemma4, url: "unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf" }
     env:
       LLAMA_BUILD: b12870
     name: parity ${{ matrix.arch }}
