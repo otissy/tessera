@@ -1601,6 +1601,137 @@ GDN_REC(64)
 GDN_REC(128)
 GDN_REC(256)
 
+
+// ---- the same layer for prompts: the tokens in parallel wherever they can be ----
+// Conv for every (channel, token) at once into `out`; the input stays (gdn_hist reads it afterwards).
+extern "C" __global__ void gdn_conv_par(const float* x, const float* hist, const float* w, float* out, int nb, int channels, int kc) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, b = blockIdx.y;
+    if (c >= channels || b >= nb) return;
+    const int nh = kc - 1;
+    float acc = 0.f;
+    for (int t = 0; t < kc; ++t) {
+        const int i = b - nh + t;  // input index; negative: from the history (oldest first)
+        const float v = i >= 0 ? x[(size_t)i * channels + c] : hist[c * nh + nh + i];
+        acc += v * w[c * kc + t];
+    }
+    out[(size_t)b * channels + c] = acc / (1.f + __expf(-acc));
+}
+
+// The conv history after nb tokens: the last kc-1 inputs (with older history while nb < kc-1).
+extern "C" __global__ void gdn_hist(const float* x, float* hist, int nb, int channels, int kc) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    const int nh = kc - 1;
+    float h[8];
+    for (int t = 0; t < nh; ++t) {
+        const int i = nb - nh + t;
+        h[t] = i >= 0 ? x[(size_t)i * channels + c] : hist[c * nh + nh + i];
+    }
+    for (int t = 0; t < nh; ++t) hist[c * nh + t] = h[t];
+}
+
+// L2-normalise every token's q and k heads in place: rows of d, the first 2*nk*d values of each token (stride xs).
+extern "C" __global__ void gdn_qknorm(float* x, int nb, int nk, int d, int xs, float eps) {
+    const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= nb * 2 * nk) return;
+    float* p = x + (size_t)(row / (2 * nk)) * xs + (size_t)(row % (2 * nk)) * d;
+    float ss = 0.f;
+    for (int i = lane; i < d; i += 32) ss += p[i] * p[i];
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffff, ss, o);
+    const float sc = rsqrtf(ss + eps);
+    for (int i = lane; i < d; i += 32) p[i] *= sc;
+}
+
+// The delta rule over nb tokens with q and k already normalised. One block per (value head, R state rows); P threads
+// share a row, each holding W = D/P of its columns in registers, so a token needs only a P-lane sum (no warp-wide
+// reductions on the critical path); the token's q and k sit in shared memory (double-buffered: one sync per token).
+template <int D, int P, int R>
+__device__ __forceinline__ void gdn_rec2_body(const float* x, const float* beta, const float* alpha, const float* dt, const float* a,
+                                              float* s, float* y, int nb, int nk, int nv) {
+    constexpr int W = D / P, PAD = W + 4, NT = R * P;
+    __shared__ __align__(16) float qs[2][P * PAD], ks[2][P * PAD];
+    const int h = blockIdx.x, tid = threadIdx.x, j = blockIdx.y * R + tid / P, part = tid % P;
+    const int kh = h % nk, key_dim = nk * D, xs = 2 * key_dim + nv * D;
+    float m[W];
+    float* srow = s + ((size_t)h * D + j) * D + part * W;
+#pragma unroll
+    for (int i = 0; i < W; i += 4) {
+        const float4 v4 = *(const float4*)(srow + i);
+        m[i] = v4.x;
+        m[i + 1] = v4.y;
+        m[i + 2] = v4.z;
+        m[i + 3] = v4.w;
+    }
+    const float dth = dt[h], ah = a[h], scale = rsqrtf((float)D);
+    auto stage = [&](int b, int buf) {
+        const float* xb = x + (size_t)b * xs;
+        for (int i = tid; i < 2 * D; i += NT) {
+            const int k = i < D ? i : i - D;
+            const float v = i < D ? xb[kh * D + k] : xb[key_dim + kh * D + k];
+            if (i < D) qs[buf][(k / W) * PAD + k % W] = v;
+            else ks[buf][(k / W) * PAD + k % W] = v;
+        }
+    };
+    float v = 0.f, be = 0.f, al = 0.f;
+    if (nb > 0) {
+        stage(0, 0);
+        v = x[2 * key_dim + h * D + j];
+        be = beta[h];
+        al = alpha[h];
+    }
+    __syncthreads();
+    for (int b = 0; b < nb; ++b) {
+        const int buf = b & 1;
+        float v1 = 0.f, be1 = 0.f, al1 = 0.f;
+        if (b + 1 < nb) {
+            stage(b + 1, buf ^ 1);
+            v1 = x[(size_t)(b + 1) * xs + 2 * key_dim + h * D + j];
+            be1 = beta[(b + 1) * nv + h];
+            al1 = alpha[(b + 1) * nv + h];
+        }
+        const float bt = 1.f / (1.f + __expf(-be));
+        const float xa = al + dth;
+        const float sp = xa > 20.f ? xa : log1pf(__expf(xa));
+        const float decay = __expf(sp * ah);
+        const float* kk = ks[buf] + part * PAD;
+        const float* qq = qs[buf] + part * PAD;
+        float d4[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int i = 0; i < W; ++i) d4[i & 3] += m[i] * kk[i];
+        float dot = (d4[0] + d4[1]) + (d4[2] + d4[3]);
+#pragma unroll
+        for (int o = 1; o < P; o <<= 1) dot += __shfl_xor_sync(0xffffffff, dot, o);
+        // S k with S already decayed
+        dot *= decay;
+        const float delta = (v - dot) * bt;
+        float o4[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int i = 0; i < W; ++i) {
+            m[i] = m[i] * decay + delta * kk[i];
+            o4[i & 3] += m[i] * qq[i];
+        }
+        float out = (o4[0] + o4[1]) + (o4[2] + o4[3]);
+#pragma unroll
+        for (int o = 1; o < P; o <<= 1) out += __shfl_xor_sync(0xffffffff, out, o);
+        if (part == 0) y[(size_t)b * nv * D + h * D + j] = out * scale;
+        v = v1;
+        be = be1;
+        al = al1;
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < W; i += 4) *(float4*)(srow + i) = make_float4(m[i], m[i + 1], m[i + 2], m[i + 3]);
+}
+#define GDN_REC2(D, P, R)                                                                                              \
+    extern "C" __global__ void __launch_bounds__(R * P) gdn_rec2_##D(const float* x, const float* beta, const float* alpha, \
+                                                                       const float* dt, const float* a, float* s, float* y, \
+                                                                       int nb, int nk, int nv) {                         \
+        gdn_rec2_body<D, P, R>(x, beta, alpha, dt, a, s, y, nb, nk, nv);                                                \
+    }
+GDN_REC2(64, 2, 64)
+GDN_REC2(128, 2, 128)
+GDN_REC2(256, 4, 128)
+
 // Gated RMS norm per value head, in place: y = rms_norm(y) * w * silu(z); one warp per (token, head) row of d.
 extern "C" __global__ void gdn_norm(float* y, const float* z, const float* w, int rows, int d, float eps) {
     const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;

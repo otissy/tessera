@@ -212,6 +212,8 @@ pub struct Cuda {
     /// the activation the f16 scratch holds a copy of: (source, values, scratch); matrices on the same input (q, k,
     /// v; gate, up) convert it once
     f16_src: Mutex<Option<(u64, usize, u64)>>,
+    /// delta-net prompt scratch (conv output): address, floats
+    gdn_tmp: Mutex<(u64, usize)>,
     /// unpack to f16, 16 values per thread
     deq16: Vec<(GgmlType, CuFunction)>,
     f16s: Mutex<(u64, usize, u64, usize)>,
@@ -430,7 +432,8 @@ impl Cuda {
                 "flash_decode_h_64", "flash_decode_h_128", "flash_decode_h_256", "rms_norm_q8", "mvq3", "flash_decode2_64",
                 "flash_decode2_128", "flash_decode2_256", "flash_decode2_h_64", "flash_decode2_h_128", "flash_decode2_h_256",
                 "mvq_glu_q8_q8_0", "mvq_glu_q8_q4_0", "mvq_glu_q8_q4_k", "mvq_glu_q8_q5_k", "mvq_glu_q8_q6_k", "gdn_conv", "gdn_rec_64", "gdn_rec_128",
-                "gdn_rec_256", "gdn_norm", "split_gate", "mul_sigmoid",
+                "gdn_rec_256", "gdn_norm", "split_gate", "mul_sigmoid", "gdn_conv_par", "gdn_hist", "gdn_qknorm", "gdn_rec2_64",
+                "gdn_rec2_128", "gdn_rec2_256",
             ] {
                 let mut f = std::ptr::null_mut();
                 let kn = std::ffi::CString::new(k).unwrap();
@@ -547,6 +550,7 @@ impl Cuda {
                 mmq_buf: Mutex::new((0, 0, 0, 0)),
                 mmq_src: Mutex::new(None),
                 f16_src: Mutex::new(None),
+                gdn_tmp: Mutex::new((0, 0)),
                 deq16,
                 f16s: Mutex::new((0, 0, 0, 0)),
                 ops,
@@ -1193,10 +1197,41 @@ impl Graph for Cuda {
         if p.kc < 2 || p.kc > 9 {
             return Err(format!("conv with {} taps", p.kc));
         }
-        let a = Args::new().p(p.x).p(p.conv_hist).p(p.conv_w).i(p.nb as i32).i(channels as i32).i(p.kc as i32);
-        self.launch(self.op("gdn_conv")?, ((channels as u32).div_ceil(256), 1), 256, a)?;
-        let a = Args::new().p(p.x).p(p.beta).p(p.alpha).p(p.dt).p(p.a).p(p.state).p(p.y).i(p.nb as i32).i(p.nk as i32).i(p.nv as i32).f(p.eps);
-        self.launch(self.op(&format!("gdn_rec_{}", p.d))?, (p.nv as u32, (p.d / 32) as u32), 128, a)?;
+        // prompts (8+ tokens): conv over all tokens at once into a scratch, q/k normalised in one pass, then the
+        // recurrence with rows held by thread pairs; TESSERA_CUDA_GDN1=1 keeps the one-kernel path
+        let par = (self.op("gdn_conv_par"), self.op("gdn_hist"), self.op("gdn_qknorm"), self.op(&format!("gdn_rec2_{}", p.d)));
+        if let (true, Ok(conv), Ok(hist), Ok(qkn), Ok(rec)) = (p.nb >= 8 && std::env::var_os("TESSERA_CUDA_GDN1").is_none(), par.0, par.1, par.2, par.3) {
+            let n = p.nb * channels;
+            let tmp = {
+                let mut t = self.gdn_tmp.lock().unwrap_or_else(|e| e.into_inner());
+                if t.1 < n {
+                    // grow without freeing (queued or recorded work may still use the old one)
+                    let cap = n.next_power_of_two();
+                    *t = (self.alloc(cap * 4)?, cap);
+                    self.moved.fetch_add(1, Ordering::Relaxed);
+                }
+                t.0
+            };
+            let a = Args::new().p(p.x).p(p.conv_hist).p(p.conv_w).p(tmp).i(p.nb as i32).i(channels as i32).i(p.kc as i32);
+            self.launch(conv, ((channels as u32).div_ceil(256), p.nb as u32), 256, a)?;
+            let a = Args::new().p(p.x).p(p.conv_hist).i(p.nb as i32).i(channels as i32).i(p.kc as i32);
+            self.launch(hist, ((channels as u32).div_ceil(256), 1), 256, a)?;
+            let rows = p.nb * 2 * p.nk;
+            let a = Args::new().p(tmp).i(p.nb as i32).i(p.nk as i32).i(p.d as i32).i(channels as i32).f(p.eps);
+            self.launch(qkn, ((rows as u32).div_ceil(4), 1), 128, a)?;
+            let (pp, rr) = match p.d {
+                64 => (2, 64),
+                128 => (2, 128),
+                _ => (4, 128),
+            };
+            let a = Args::new().p(tmp).p(p.beta).p(p.alpha).p(p.dt).p(p.a).p(p.state).p(p.y).i(p.nb as i32).i(p.nk as i32).i(p.nv as i32);
+            self.launch(rec, (p.nv as u32, (p.d / rr) as u32), (pp * rr) as u32, a)?;
+        } else {
+            let a = Args::new().p(p.x).p(p.conv_hist).p(p.conv_w).i(p.nb as i32).i(channels as i32).i(p.kc as i32);
+            self.launch(self.op("gdn_conv")?, ((channels as u32).div_ceil(256), 1), 256, a)?;
+            let a = Args::new().p(p.x).p(p.beta).p(p.alpha).p(p.dt).p(p.a).p(p.state).p(p.y).i(p.nb as i32).i(p.nk as i32).i(p.nv as i32).f(p.eps);
+            self.launch(self.op(&format!("gdn_rec_{}", p.d))?, (p.nv as u32, (p.d / 32) as u32), 128, a)?;
+        }
         let rows = p.nb * p.nv;
         let a = Args::new().p(p.y).p(p.z).p(p.norm).i(rows as i32).i(p.d as i32).f(p.eps);
         self.launch(self.op("gdn_norm")?, ((rows as u32).div_ceil(4), 1), 128, a)
