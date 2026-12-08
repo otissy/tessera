@@ -39,7 +39,7 @@ pub enum Arch {
     Gemma4,
 }
 
-pub const SUPPORTED: &str = "llama (incl. Mixtral-style MoE), qwen2, qwen3, qwen3moe, qwen35, qwen35moe, gemma2, gemma3, gemma4 (dense), phi3, granite, olmo2, smollm3";
+pub const SUPPORTED: &str = "llama (incl. Mixtral-style MoE), qwen2, qwen3, qwen3moe, qwen35, qwen35moe, gemma2, gemma3, gemma4, phi3, granite, olmo2, smollm3";
 
 impl Arch {
     fn from_name(s: &str) -> Option<Arch> {
@@ -198,6 +198,25 @@ struct Layer {
     out_scale: f32,
     /// per-layer token embedding branch (Gemma 4)
     ple: Option<Ple>,
+    /// key/value heads of this layer
+    n_kv: usize,
+    /// Gemma 4 MoE: experts beside the dense feed-forward
+    moe2: Option<Box<G4Moe>>,
+}
+
+/// Gemma 4's expert block: router on rms_norm(x) * in_scale (already / sqrt(n_embd)), softmax, top k renormalised;
+/// gate and up fused per expert (gate rows first), each expert's output times its down_scale; own pre/post norms.
+struct G4Moe {
+    router: TRef,
+    in_scale: Vec<f32>,
+    gate_up: TRef,
+    down: TRef,
+    /// rows of one expert's gate (and of its up)
+    ff: usize,
+    down_scale: Vec<f32>,
+    pre_norm: Vec<f32>,
+    post_norm_1: Vec<f32>,
+    post_norm_2: Vec<f32>,
 }
 
 /// Gemma 4's per-layer input branch: x += norm(proj(gelu(inp_gate x) * per-layer input)).
@@ -344,7 +363,18 @@ impl Model {
         // MTP / next-token blocks come after the trunk and are not part of the forward pass
         let n_layer = need("block_count")? - u("nextn_predict_layers").unwrap_or(0);
         let n_head = need("attention.head_count")?;
-        let n_head_kv = u("attention.head_count_kv").unwrap_or(n_head);
+        // KV heads: one number, or one per layer (Gemma 4 26B)
+        let kv_per_layer: Option<Vec<usize>> = gguf
+            .arch_key("attention.head_count_kv")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect());
+        let n_head_kv = match &kv_per_layer {
+            Some(v) => v.iter().copied().max().unwrap_or(n_head),
+            None => u("attention.head_count_kv").unwrap_or(n_head),
+        };
+        if kv_per_layer.as_ref().is_some_and(|v| v.iter().any(|&k| k == 0 || n_head % k != 0)) {
+            return Err("odd per-layer key/value head counts".into());
+        }
         let head_dim = u("attention.key_length").unwrap_or(n_embd / n_head);
         if n_head == 0 || n_head_kv == 0 || n_head % n_head_kv != 0 {
             return Err(format!("odd head counts: {n_head} query heads, {n_head_kv} key/value heads"));
@@ -430,7 +460,33 @@ impl Model {
         let mut layers = Vec::with_capacity(n_layer);
         for i in 0..n_layer {
             let t = |s: &str| format!("blk.{i}.{s}");
-            let ffn = if gguf.tensor(&t("ffn_gate_inp.weight")).is_some() {
+            // Gemma 4 MoE: the dense FFN stays (the layer's `ffn`) and the experts run beside it
+            let moe2 = if arch == Arch::Gemma4 && gguf.tensor(&t("ffn_gate_inp.weight")).is_some() {
+                if n_expert == 0 || n_expert_used == 0 || n_expert_used > n_expert {
+                    return Err(format!("layer {i} has experts but the file gives {n_expert} experts, {n_expert_used} used"));
+                }
+                let gate_up = m.tref(&t("ffn_gate_up_exps.weight"))?;
+                let down = m.tref(&t("ffn_down_exps.weight"))?;
+                let ff = gate_up.rows / n_expert / 2;
+                if gate_up.cols != n_embd || gate_up.rows != 2 * ff * n_expert || down.rows != n_embd * n_expert || down.cols != ff {
+                    return Err(format!("layer {i}: expert tensors have unexpected shapes"));
+                }
+                let isq = 1.0 / (n_embd as f32).sqrt();
+                Some(Box::new(G4Moe {
+                    router: m.mat(&t("ffn_gate_inp.weight"), n_expert, n_embd)?,
+                    in_scale: m.vec(&t("ffn_gate_inp.scale"), n_embd)?.into_iter().map(|v| v * isq).collect(),
+                    gate_up,
+                    down,
+                    ff,
+                    down_scale: m.opt_vec(&t("ffn_down_exps.scale"), n_expert)?.unwrap_or_else(|| vec![1.0; n_expert]),
+                    pre_norm: m.vec(&t("pre_ffw_norm_2.weight"), n_embd)?,
+                    post_norm_1: m.vec(&t("post_ffw_norm_1.weight"), n_embd)?,
+                    post_norm_2: m.vec(&t("post_ffw_norm_2.weight"), n_embd)?,
+                }))
+            } else {
+                None
+            };
+            let ffn = if moe2.is_none() && gguf.tensor(&t("ffn_gate_inp.weight")).is_some() {
                 if n_expert == 0 || n_expert_used == 0 || n_expert_used > n_expert {
                     return Err(format!("layer {i} has experts but the file gives {n_expert} experts, {n_expert_used} used"));
                 }
@@ -473,7 +529,8 @@ impl Model {
                 None => hp.window.is_some() && (i % swa_pattern) < swa_pattern - 1,
             };
             let hd = if swa_array.is_some() && swa { head_dim_swa } else { head_dim };
-            let (q_dim, kv_dim) = (n_head * hd, n_head_kv * hd);
+            let n_kv = kv_per_layer.as_ref().and_then(|v| v.get(i).copied()).unwrap_or(n_head_kv);
+            let (q_dim, kv_dim) = (n_head * hd, n_kv * hd);
             let gdn = if recurrent[i] {
                 let ss = hp.ssm.expect("ssm sizes");
                 let (conv_dim, nv) = (ss.conv_dim(), ss.dt_rank);
@@ -513,7 +570,10 @@ impl Model {
                 let qkv = m.mat(&t("attn_qkv.weight"), q_dim + 2 * kv_dim, n_embd)?;
                 (qkv.rows_range(0, q_dim), qkv.rows_range(q_dim, kv_dim), qkv.rows_range(q_dim + kv_dim, kv_dim))
             } else {
-                (m.mat(&t("attn_q.weight"), q_dim, n_embd)?, m.mat(&t("attn_k.weight"), kv_dim, n_embd)?, m.mat(&t("attn_v.weight"), kv_dim, n_embd)?)
+                let wk = m.mat(&t("attn_k.weight"), kv_dim, n_embd)?;
+                // no V weight (Gemma 4 full-attention layers): V is the K projection (normalised without a weight)
+                let wv = if gguf.tensor(&t("attn_v.weight")).is_none() && arch == Arch::Gemma4 { wk } else { m.mat(&t("attn_v.weight"), kv_dim, n_embd)? };
+                (m.mat(&t("attn_q.weight"), q_dim, n_embd)?, wk, wv)
             };
             let attn_norm = m.opt_vec(&t("attn_norm.weight"), n_embd)?;
             // Qwen 3.5 names its pre-FFN norm post_attention_norm
@@ -555,6 +615,8 @@ impl Model {
                 hd,
                 kv_src,
                 v_norm: arch == Arch::Gemma4,
+                n_kv,
+                moe2,
                 out_scale: m.opt_vec(&t("layer_output_scale.weight"), 1)?.map_or(1.0, |v| v[0]),
                 ple,
             });
@@ -1012,7 +1074,7 @@ impl<'m> Session<'m> {
         let gpu_n = if gpu.is_some() { m.full_gpu.as_ref().map_or(0, |g| g.layers.len()) } else { 0 };
         let cache_len = |l: usize| {
             let ly = &m.layers[l];
-            if l < gpu_n || ly.gdn.is_some() || ly.kv_src.is_some() { 0 } else { n_ctx * hp.n_head_kv * ly.hd }
+            if l < gpu_n || ly.gdn.is_some() || ly.kv_src.is_some() { 0 } else { n_ctx * ly.n_kv * ly.hd }
         };
         Session {
             gpu,
@@ -1484,8 +1546,8 @@ impl<'m> Session<'m> {
         let ne = hp.n_embd;
         // buffers for the largest head size (Gemma 4's layers differ); each layer uses its own below
         let hd_max = m.layers.iter().map(|l| l.hd).max().unwrap_or(hp.head_dim);
-        let (q_max, kv_max) = (hp.n_head * hd_max, hp.n_head_kv * hd_max);
-        let group = hp.n_head / hp.n_head_kv;
+        let q_max = hp.n_head * hd_max;
+        let kv_max = m.layers.iter().map(|l| l.n_kv * l.hd).max().unwrap_or(hp.n_head_kv * hp.head_dim);
         let scale = m.attn_scale;
         let neox = m.arch.neox();
         let freqs = m.rope_freqs.as_deref();
@@ -1565,7 +1627,8 @@ impl<'m> Session<'m> {
 
         for (l, layer) in m.layers.iter().enumerate().skip(start) {
             let hd = layer.hd;
-            let (q_dim, kv_dim) = (hp.n_head * hd, hp.n_head_kv * hd);
+            let (q_dim, kv_dim) = (hp.n_head * hd, layer.n_kv * hd);
+            let group = hp.n_head / layer.n_kv;
             let (q, k, v, att) = (&mut q_buf[..nb * q_dim], &mut k_buf[..nb * kv_dim], &mut v_buf[..nb * kv_dim], &mut att_buf[..nb * q_dim]);
             // attention
             set_acts(&x, layer.attn_norm.as_deref(), eps, ne, &mut acts);
@@ -1702,6 +1765,15 @@ impl<'m> Session<'m> {
                     self.moe(*router, *gate, *up, *down, shared.as_deref(), &acts, &mut o, false)?;
                     clock.lap("moe ffn");
                 }
+            }
+            // Gemma 4 MoE: dense output post-normed, plus the experts on the same attention output
+            if let Some(g) = &layer.moe2 {
+                o.chunks_exact_mut(ne).for_each(|r| ops::rms_norm_inplace(r, &g.post_norm_1, eps));
+                let mut oe = vec![0f32; nb * ne];
+                self.moe_g4(g, &x, &mut oe)?;
+                oe.chunks_exact_mut(ne).for_each(|r| ops::rms_norm_inplace(r, &g.post_norm_2, eps));
+                add(&mut o, Some(&oe[..]));
+                clock.lap("moe ffn");
             }
             if let Some(w) = &layer.ffn_post_norm {
                 o.chunks_exact_mut(ne).for_each(|r| ops::rms_norm_inplace(r, w, eps));
@@ -1944,6 +2016,47 @@ impl<'m> Session<'m> {
             }
         }
         self.experts_cpu(&on_cpu, acts, out);
+        Ok(())
+    }
+
+    /// Gemma 4's expert block for the batch: out[b] = sum of the chosen experts' outputs, each weighted by its
+    /// renormalised router probability times the expert's down scale.
+    fn moe_g4(&self, g: &G4Moe, x: &[f32], out: &mut [f32]) -> Result<()> {
+        let hp = &self.m.hp;
+        let (ne, n_exp, k) = (hp.n_embd, hp.n_expert, hp.n_expert_used);
+        let nb = x.len() / ne;
+        let mut ra: Vec<Act> = (0..nb).map(|_| Act::new(&[])).collect();
+        set_acts(x, Some(&g.in_scale[..]), hp.eps, ne, &mut ra);
+        let mut logits = vec![0f32; nb * n_exp];
+        ops::matmul_refs(&self.m.qm(g.router), &ra.iter().collect::<Vec<_>>(), &mut logits);
+        let mut ea: Vec<Act> = (0..nb).map(|_| Act::new(&[])).collect();
+        set_acts(x, Some(&g.pre_norm[..]), hp.eps, ne, &mut ea);
+        let mut routed: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_exp];
+        let mut idx: Vec<usize> = Vec::with_capacity(n_exp);
+        for (b, l) in logits.chunks_exact_mut(n_exp).enumerate() {
+            ops::softmax(l);
+            idx.clear();
+            idx.extend(0..n_exp);
+            if k < n_exp {
+                idx.select_nth_unstable_by(k - 1, |&a, &c| l[c].total_cmp(&l[a]));
+            }
+            let top = &idx[..k];
+            let sum: f32 = top.iter().map(|&e| l[e]).sum();
+            for &e in top {
+                routed[e].push((b, l[e] / sum * g.down_scale[e]));
+            }
+        }
+        let jobs: Vec<ExpertJob> = routed
+            .into_iter()
+            .enumerate()
+            .filter(|(_, t)| !t.is_empty())
+            .map(|(e, toks)| {
+                let gu = g.gate_up.expert(e, n_exp);
+                ExpertJob { gate: gu.rows_range(0, g.ff), up: gu.rows_range(g.ff, g.ff), down: g.down.expert(e, n_exp), toks }
+            })
+            .collect();
+        out.fill(0.0);
+        self.experts_cpu(&jobs, &ea, out);
         Ok(())
     }
 
