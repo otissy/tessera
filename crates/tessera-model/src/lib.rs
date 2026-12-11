@@ -212,6 +212,8 @@ struct Layer {
     hc: Option<Box<[HcMix; 2]>>,
     /// adds the n-gram hash embedding before the attention mixer (Qwen 4)
     qple: Option<Box<QPle>>,
+    /// sparse attention indexer (Qwen 4's full-attention layers)
+    qsa: Option<Box<Qsa>>,
 }
 
 /// Gemma 4's expert block: router on rms_norm(x) * in_scale (already / sqrt(n_embd)), softmax, top k renormalised;
@@ -277,6 +279,26 @@ struct QPle {
     conv: Vec<f32>,
 }
 
+/// Qwen 4's sparse attention (QSA): an indexer scores blocks of `kpool` cached tokens, and a token attends only to
+/// the `top` best blocks it can see plus its own unfinished block. Block key = the mean of its tokens' raw keys, RMS
+/// normalised, rotated to the block's first position; score = sum over heads of relu(q_h . key) / sqrt(dim).
+struct Qsa {
+    q_proj: TRef,
+    k_proj: TRef,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+}
+
+/// QSA sizes, the same for every layer.
+#[derive(Clone, Copy)]
+struct QsaCfg {
+    kpool: usize,
+    /// blocks attended to (indexer top_k / kpool)
+    top: usize,
+    heads: usize,
+    dim: usize,
+}
+
 /// Weights of one gated delta-net layer.
 struct Gdn {
     /// conv channels: q, k, v
@@ -335,6 +357,7 @@ pub struct Model {
     /// Qwen 4: the final mixer (it is the output norm) and the n-gram hash table
     hc_head: Option<HcMix>,
     hash: Option<PleHash>,
+    qsa: Option<QsaCfg>,
 }
 
 /// Small weights of a gated delta-net layer on the GPU.
@@ -545,6 +568,22 @@ impl Model {
             .flatten();
         let head_dim_swa = u("attention.key_length_swa").unwrap_or(head_dim);
         let n_kv_start = n_layer - u("attention.shared_kv_layers").unwrap_or(0).min(n_layer);
+        // Qwen 4 sparse attention: layers with a compress ratio (one block size for all) and indexer weights
+        let ratios: Vec<usize> = gguf
+            .arch_key("attention.compress_ratios")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect())
+            .unwrap_or_default();
+        let qsa_cfg = match ratios.iter().take(n_layer).copied().filter(|&r| r > 0).max() {
+            Some(kpool) if arch == Arch::Qwen4 => {
+                let top_k = need("attention.indexer.top_k")?;
+                if ratios.iter().take(n_layer).any(|&r| r != 0 && r != kpool) || kpool < 2 || top_k % kpool != 0 {
+                    return Err(format!("odd sparse attention settings: compress ratios {ratios:?}, top_k {top_k}"));
+                }
+                Some(QsaCfg { kpool, top: top_k / kpool, heads: need("attention.indexer.head_count")?, dim: need("attention.indexer.key_length")? })
+            }
+            _ => None,
+        };
         let mut qk_norm_full = false;
         let mut layers = Vec::with_capacity(n_layer);
         for i in 0..n_layer {
@@ -696,6 +735,15 @@ impl Model {
             } else {
                 None
             };
+            let qsa = match qsa_cfg {
+                Some(c) if !recurrent[i] && ratios.get(i).is_some_and(|&r| r > 0) => Some(Box::new(Qsa {
+                    q_proj: m.mat(&t("indexer.q_proj.weight"), c.heads * c.dim, n_embd)?,
+                    k_proj: m.mat(&t("indexer.k_proj.weight"), c.dim, n_embd)?,
+                    q_norm: m.vec(&t("indexer.q_norm.weight"), c.dim)?,
+                    k_norm: m.vec(&t("indexer.k_norm.weight"), c.dim)?,
+                })),
+                _ => None,
+            };
             let ple = if hp.n_embd_per_layer > 0 && gguf.tensor(&t("inp_gate.weight")).is_some() {
                 let npl = hp.n_embd_per_layer;
                 Some(Ple { inp_gate: m.mat(&t("inp_gate.weight"), npl, n_embd)?, proj: m.mat(&t("proj.weight"), n_embd, npl)?, post_norm: m.vec(&t("post_norm.weight"), n_embd)? })
@@ -731,6 +779,7 @@ impl Model {
                 ple,
                 hc,
                 qple,
+                qsa,
             });
             if full {
                 qk_norm_full = true;
@@ -833,6 +882,7 @@ impl Model {
             ple_proj_norm,
             hc_head,
             hash,
+            qsa: qsa_cfg,
         })
     }
 
@@ -1162,6 +1212,10 @@ pub struct Session<'m> {
     /// per channel the last (kernel - 1) * ngram inputs, oldest first
     toks: Vec<u32>,
     ple_hist: Vec<f32>,
+    /// Qwen 4 sparse attention per layer: every position's raw indexer key, the finished blocks' keys, how many
+    qsa_k: Vec<Vec<f32>>,
+    qsa_pool: Vec<Vec<f32>>,
+    qsa_np: Vec<usize>,
 }
 
 /// The running state of one gated delta-net layer.
@@ -1251,6 +1305,9 @@ impl<'m> Session<'m> {
             logits: vec![0.0; hp.n_vocab],
             toks: Vec::new(),
             ple_hist: m.hash.as_ref().map_or(Vec::new(), |h| vec![0.0; hp.hc * hp.n_embd * (h.kernel - 1) * h.ngram]),
+            qsa_k: m.layers.iter().map(|l| match (&l.qsa, m.qsa) { (Some(_), Some(c)) => vec![0.0; n_ctx * c.dim], _ => Vec::new() }).collect(),
+            qsa_pool: m.layers.iter().map(|l| match (&l.qsa, m.qsa) { (Some(_), Some(c)) => vec![0.0; n_ctx / c.kpool * c.dim], _ => Vec::new() }).collect(),
+            qsa_np: vec![0; hp.n_layer],
         }
     }
 
@@ -1369,6 +1426,7 @@ impl<'m> Session<'m> {
         self.pos = 0;
         self.toks.clear();
         self.ple_hist.fill(0.0);
+        self.qsa_np.fill(0);
         for r in self.rec.iter_mut().flatten() {
             r.conv.fill(0.0);
             r.s.fill(0.0);
@@ -1886,6 +1944,12 @@ impl<'m> Session<'m> {
                 self.v_cache[l][pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(vb);
             }
             clock.lap("norm/rope");
+            // Qwen 4: the cached positions each token attends to (None: all of them)
+            let sel = match (&layer.qsa, m.qsa) {
+                (Some(qs), Some(c)) => self.qsa_select(l, qs, c, &acts, pos0, &tables)?,
+                _ => Vec::new(),
+            };
+            clock.lap("indexer");
             {
                 let src = layer.kv_src.unwrap_or(l);
                 let (kc, vc, qr) = (&self.k_cache[src], &self.v_cache[src], &*q);
@@ -1898,9 +1962,11 @@ impl<'m> Session<'m> {
                     let pos = pos0 + b;
                     let first = window.map_or(0, |w| (pos + 1).saturating_sub(w));
                     let qh = &qr[b * q_dim + h * hd..b * q_dim + (h + 1) * hd];
-                    let mut scores = vec![0f32; pos + 1 - first];
+                    let list = sel.get(b).and_then(|v| v.as_deref());
+                    let at = |i: usize| list.map_or(first + i, |v| v[i]);
+                    let mut scores = vec![0f32; list.map_or(pos + 1 - first, <[usize]>::len)];
                     for (i, s) in scores.iter_mut().enumerate() {
-                        let off = (first + i) * kv_dim + kh * hd;
+                        let off = at(i) * kv_dim + kh * hd;
                         *s = quant::dot(qh, &kc[off..off + hd]) * scale;
                     }
                     if let Some(cap) = softcap {
@@ -1911,7 +1977,7 @@ impl<'m> Session<'m> {
                     let dst = unsafe { out.slice(b * q_dim + h * hd, hd) };
                     dst.fill(0.0);
                     for (i, p) in scores.iter().enumerate() {
-                        let off = (first + i) * kv_dim + kh * hd;
+                        let off = at(i) * kv_dim + kh * hd;
                         for (d, val) in dst.iter_mut().zip(&vc[off..off + hd]) {
                             *d += p * val;
                         }
@@ -2049,6 +2115,98 @@ impl<'m> Session<'m> {
         }
         let refs: Vec<&Act> = hs.iter().collect();
         m.mm(down, &refs, out)
+    }
+
+    /// Qwen 4 sparse attention for a batch of an attention layer: stores the tokens' raw indexer keys, and returns per
+    /// token the positions it attends to: its `top` best-scoring finished blocks and its own unfinished one. None while
+    /// it can see no more than `top` blocks (then it sees them all: plain causal attention).
+    fn qsa_select(&mut self, l: usize, qs: &Qsa, c: QsaCfg, acts: &[Act], pos0: usize, tables: &[Vec<(f32, f32)>]) -> Result<Vec<Option<Vec<usize>>>> {
+        let m = self.m;
+        let hp = &m.hp;
+        let (nb, dim, kp, eps, neox) = (acts.len(), c.dim, c.kpool, hp.eps, m.arch.neox());
+        let refs: Vec<&Act> = acts.iter().collect();
+        let mut kr = vec![0f32; nb * dim];
+        m.mm(qs.k_proj, &refs, &mut kr)?;
+        self.qsa_k[l][pos0 * dim..(pos0 + nb) * dim].copy_from_slice(&kr);
+        let nv_max = (pos0 + nb) / kp;
+        if nv_max <= c.top {
+            return Ok(Vec::new());
+        }
+        // the queries: per head RMS-normalised and rotated
+        let qw = c.heads * dim;
+        let mut q = vec![0f32; nb * qw];
+        m.mm(qs.q_proj, &refs, &mut q)?;
+        for (b, row) in q.chunks_exact_mut(qw).enumerate() {
+            for h in row.chunks_exact_mut(dim) {
+                ops::rms_norm_inplace(h, &qs.q_norm, eps);
+                ops::rope_with(h, &tables[b], neox);
+            }
+        }
+        // keys of the blocks finished since the last call
+        let mut tab = Vec::new();
+        for j in self.qsa_np[l]..nv_max {
+            let mut pk = vec![0f32; dim];
+            for t in 0..kp {
+                pk.iter_mut().zip(&self.qsa_k[l][(j * kp + t) * dim..(j * kp + t + 1) * dim]).for_each(|(a, v)| *a += v);
+            }
+            pk.iter_mut().for_each(|v| *v /= kp as f32);
+            ops::rms_norm_inplace(&mut pk, &qs.k_norm, eps);
+            ops::rope_table((j * kp) as f32 * hp.rope_pos_scale, hp.rope_dims, hp.rope_base, m.rope_freqs.as_deref(), &mut tab);
+            if hp.rope_mscale != 1.0 {
+                tab.iter_mut().for_each(|(co, si)| {
+                    *co *= hp.rope_mscale;
+                    *si *= hp.rope_mscale;
+                });
+            }
+            ops::rope_with(&mut pk, &tab, neox);
+            self.qsa_pool[l][j * dim..(j + 1) * dim].copy_from_slice(&pk);
+        }
+        self.qsa_np[l] = nv_max;
+        // scores of the visible blocks, chunks of blocks in parallel (decoding has one token)
+        let pools = &self.qsa_pool[l];
+        let scale = 1.0 / (dim as f32).sqrt();
+        let mut scores = vec![0f32; nb * nv_max];
+        const CH: usize = 256;
+        let n_ch = nv_max.div_ceil(CH);
+        {
+            let sh = SharedMut::new(&mut scores);
+            let q = &q;
+            tessera_cpu::pool::global().run(nb * n_ch, &|t| {
+                let (b, ch) = (t / n_ch, t % n_ch);
+                let nv = ((pos0 + b + 1) / kp).min(nv_max);
+                let (j0, j1) = (ch * CH, ((ch + 1) * CH).min(nv));
+                if j0 >= j1 || nv <= c.top {
+                    return;
+                }
+                // SAFETY: task t writes only blocks j0..j1 of token b
+                let dst = unsafe { sh.slice(b * nv_max + j0, j1 - j0) };
+                for (j, d) in (j0..j1).zip(dst.iter_mut()) {
+                    let k = &pools[j * dim..(j + 1) * dim];
+                    *d = q[b * qw..(b + 1) * qw].chunks_exact(dim).map(|qh| quant::dot(qh, k).max(0.0)).sum::<f32>() * scale;
+                }
+            });
+        }
+        let mut out = Vec::with_capacity(nb);
+        let mut idx: Vec<usize> = Vec::new();
+        for b in 0..nb {
+            let pos = pos0 + b;
+            let nv = (pos + 1) / kp;
+            if nv <= c.top {
+                out.push(None);
+                continue;
+            }
+            let sc = &scores[b * nv_max..b * nv_max + nv];
+            idx.clear();
+            idx.extend(0..nv);
+            // the best `top` blocks (ties: the earlier block)
+            idx.select_nth_unstable_by(c.top - 1, |&a, &z| sc[z].total_cmp(&sc[a]).then(a.cmp(&z)));
+            let mut picked = idx[..c.top].to_vec();
+            picked.sort_unstable();
+            let mut list: Vec<usize> = picked.iter().flat_map(|&j| j * kp..(j + 1) * kp).collect();
+            list.extend(nv * kp..=pos);
+            out.push(Some(list));
+        }
+        Ok(out)
     }
 
     /// A hyper-connection mixer for the batch: `res` holds hc streams of n_embd per token. cur[b] = the mean over the
