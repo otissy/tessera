@@ -82,7 +82,7 @@ impl Pre {
             "minicpm5" => pre([Some(Pass::Digits(3)), Some(Pass::Cl100k { contr: true, digits: 255, marks: false, nl: true }), None, None], true),
             "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "domyn-edge" | "megrez" | "stablelm2" | "hunyuan" | "grok-2" | "solar-open"
             | "bailingmoe" | "bailingmoe2" | "llada-moe" => Pre::QWEN2,
-            "qwen35" => one(Pass::Cl100k { contr: true, digits: 1, marks: true, nl: true }, false),
+            "qwen35" | "qwen4" => one(Pass::Cl100k { contr: true, digits: 1, marks: true, nl: true }, false),
             "seed-coder" => one(Pass::Cl100k { contr: true, digits: 1, marks: false, nl: false }, false),
             "ufakzeka" => one(Pass::Cl100k { contr: false, digits: 1, marks: false, nl: true }, false),
             "laguna" => pre([Some(Pass::Lines), Some(QWEN), None, None], false),

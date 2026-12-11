@@ -13,10 +13,10 @@ use tessera_cpu::ops::{self, QMatrix};
 use tessera_cpu::pool::SharedMut;
 use tessera_cpu::qdot::Act;
 use tessera_cpu::quant;
-use tessera_gguf::{Endian, GgmlType, Gguf, Value};
+use tessera_gguf::{split, Endian, GgmlType, Gguf, Value};
 use tessera_tokenizer::Tokenizer;
 
-pub use mmap::Mmap;
+pub use mmap::{Maps, Mmap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arch {
@@ -34,12 +34,15 @@ pub enum Arch {
     Qwen35,
     /// Qwen 3.5 / 3.6 MoE: the same layers, experts plus a gated shared expert
     Qwen35Moe,
+    /// Qwen 4 (qwen4exp): Qwen 3.5's layers on hyper-connections (several residual streams), an n-gram hash
+    /// embedding branch, sparse attention over picked blocks
+    Qwen4,
     /// Gemma 4: sliding / full attention with their own head sizes, KV shared by the last layers, per-layer
     /// token embeddings
     Gemma4,
 }
 
-pub const SUPPORTED: &str = "llama (incl. Mixtral-style MoE), qwen2, qwen3, qwen3moe, qwen35, qwen35moe, gemma2, gemma3, gemma4, phi3, granite, olmo2, smollm3";
+pub const SUPPORTED: &str = "llama (incl. Mixtral-style MoE), qwen2, qwen3, qwen3moe, qwen35, qwen35moe, qwen4exp, gemma2, gemma3, gemma4, phi3, granite, olmo2, smollm3";
 
 impl Arch {
     fn from_name(s: &str) -> Option<Arch> {
@@ -57,6 +60,7 @@ impl Arch {
             "qwen35" => Arch::Qwen35,
             "qwen35moe" => Arch::Qwen35Moe,
             "gemma4" => Arch::Gemma4,
+            "qwen4exp" => Arch::Qwen4,
             _ => return None,
         })
     }
@@ -96,6 +100,8 @@ pub struct HParams {
     pub rope_dims_swa: usize,
     /// per-layer token embedding width (Gemma 4), 0 = none
     pub n_embd_per_layer: usize,
+    /// residual streams (Qwen 4 hyper-connections), 0 = one plain residual
+    pub hc: usize,
 }
 
 /// Sizes of the gated delta-net layers: a causal conv of `d_conv` taps over q, k and v, then per value head a
@@ -202,6 +208,10 @@ struct Layer {
     n_kv: usize,
     /// Gemma 4 MoE: experts beside the dense feed-forward
     moe2: Option<Box<G4Moe>>,
+    /// hyper-connection mixers before attention and before the feed-forward (Qwen 4; they replace the norms)
+    hc: Option<Box<[HcMix; 2]>>,
+    /// adds the n-gram hash embedding before the attention mixer (Qwen 4)
+    qple: Option<Box<QPle>>,
 }
 
 /// Gemma 4's expert block: router on rms_norm(x) * in_scale (already / sqrt(n_embd)), softmax, top k renormalised;
@@ -226,6 +236,47 @@ struct Ple {
     post_norm: Vec<f32>,
 }
 
+/// A hyper-connection mixer (Qwen 4), before each block: the residual is `hc` streams of n_embd. Each stream is
+/// RMS-normalised (its own weights), every value gated by sigmoid(up(silu(down(xn) / hc))), and the streams averaged
+/// into the block's input. The block's output goes back into stream s times 2 sigmoid(inject_s / hc).
+struct HcMix {
+    /// hc * n_embd norm weights, stream after stream
+    norm: Vec<f32>,
+    /// low-rank rows, then (merged tensor) the hc inject rows
+    down: TRef,
+    /// rows of `down` that are the low-rank part
+    lr: usize,
+    /// separate inject rows, when not merged into `down`; neither: no inject (the final mixer)
+    inject: Option<TRef>,
+    up: TRef,
+}
+
+/// Qwen 4's n-gram hash embedding: every token looks up `heads` rows of a big table, picked by hashes of the token
+/// and the `ngram - 1` tokens before it (an EOS or the start cuts the window).
+struct PleHash {
+    table: TRef,
+    ngram: usize,
+    per_gram: usize,
+    eos: u32,
+    mult: Vec<u64>,
+    offsets: Vec<u64>,
+    vocab: Vec<u64>,
+    /// conv taps, spaced `ngram` tokens apart
+    kernel: usize,
+}
+
+/// The layer that adds the hash embedding (Qwen 4): a gate per stream from the key and the stream, the gated value
+/// added to every stream, plus a causal depthwise conv (dilated) of its normalised copy.
+struct QPle {
+    key: TRef,
+    value: TRef,
+    norm_key: Vec<f32>,
+    norm_query: Vec<f32>,
+    norm_conv: Vec<f32>,
+    /// conv[channel * kernel + tap]
+    conv: Vec<f32>,
+}
+
 /// Weights of one gated delta-net layer.
 struct Gdn {
     /// conv channels: q, k, v
@@ -242,10 +293,13 @@ struct Gdn {
     /// RMS norm weights of one value head
     norm: Vec<f32>,
     out: TRef,
+    /// output gate sigmoid(z) instead of silu(z) (Qwen 4)
+    sig_gate: bool,
 }
 
 pub struct Model {
-    map: Mmap,
+    /// the model's file, or all files of a split model as one range of bytes
+    map: Maps,
     pub gguf: Gguf,
     pub arch: Arch,
     pub hp: HParams,
@@ -278,6 +332,9 @@ pub struct Model {
     ple_embd: Option<TRef>,
     ple_proj: Option<TRef>,
     ple_proj_norm: Vec<f32>,
+    /// Qwen 4: the final mixer (it is the output norm) and the n-gram hash table
+    hc_head: Option<HcMix>,
+    hash: Option<PleHash>,
 }
 
 /// Small weights of a gated delta-net layer on the GPU.
@@ -343,15 +400,46 @@ impl Model {
 
     fn load(path: impl AsRef<Path>) -> Result<Model> {
         let path = path.as_ref();
-        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let map = Mmap::open(&file).map_err(|e| format!("{}: could not map the file: {e}", path.display()))?;
-        let gguf = tessera_gguf::read(&map[..], Some(map.len() as u64)).map_err(|e| e.to_string())?;
-        if gguf.endian == Endian::Big {
-            return Err("big-endian GGUF files can't be run yet".into());
-        }
-        if let Some((_, count)) = gguf.split() {
-            return Err(format!("this model is split into {count} files; loading split models comes in a later step"));
-        }
+        let open = |p: &Path| -> Result<(Mmap, Gguf)> {
+            let file = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            let map = Mmap::open(&file).map_err(|e| format!("{}: could not map the file: {e}", p.display()))?;
+            let g = tessera_gguf::read(&map[..], Some(map.len() as u64)).map_err(|e| format!("{}: {e}", p.display()))?;
+            if g.endian == Endian::Big {
+                return Err("big-endian GGUF files can't be run yet".into());
+            }
+            Ok((map, g))
+        };
+        let (map, mut gguf) = open(path)?;
+        let map = match gguf.split() {
+            None => Maps::new(vec![map]),
+            // a split model: the first file holds the metadata; every file's tensors go into one table, their
+            // offsets moved to the combined range of bytes (file i starts where file i - 1 ends)
+            Some((_, count)) => {
+                let paths = split::shard_paths(path)
+                    .filter(|v| v.len() as u64 == count)
+                    .ok_or_else(|| format!("this model is split into {count} files, but the name doesn't end in -0000N-of-{count:05}.gguf"))?;
+                drop(map);
+                let mut maps = Vec::with_capacity(paths.len());
+                let mut base = 0u64;
+                for (i, p) in paths.iter().enumerate() {
+                    let (m, g) = open(p)?;
+                    if g.split() != Some((i as u64, count)) {
+                        return Err(format!("{}: not file {} of {count} of this model", p.display(), i + 1));
+                    }
+                    if i == 0 {
+                        gguf = g;
+                    } else {
+                        for mut t in g.tensors {
+                            t.offset = base + g.data_offset + t.offset - gguf.data_offset;
+                            gguf.tensors.push(t);
+                        }
+                    }
+                    base += m.len() as u64;
+                    maps.push(m);
+                }
+                Maps::new(maps)
+            }
+        };
         let arch_name = gguf.architecture().unwrap_or("?").to_string();
         let arch = Arch::from_name(&arch_name).ok_or_else(|| format!("architecture \"{arch_name}\" is not supported yet (supported: {SUPPORTED})"))?;
         let tokenizer = Tokenizer::from_gguf(&gguf)?;
@@ -387,7 +475,7 @@ impl Model {
             _ => 1.0,
         };
 
-        let m = Loader { g: &gguf, map: &map[..] };
+        let m = Loader { g: &gguf, map: &map };
         let embd = m.tref("token_embd.weight")?;
         let output = if gguf.tensor("output.weight").is_some() { m.tref("output.weight")? } else { embd };
         let n_vocab = embd.rows;
@@ -414,7 +502,7 @@ impl Model {
             rope_base_swa: f("rope.freq_base_swa").unwrap_or(if matches!(arch, Arch::Gemma3 | Arch::Gemma4) { 10000.0 } else { f("rope.freq_base").unwrap_or(10000.0) }),
             rope_pos_scale,
             rope_mscale: f("rope.scaling.attn_factor").unwrap_or(1.0),
-            ssm: if matches!(arch, Arch::Qwen35 | Arch::Qwen35Moe) {
+            ssm: if matches!(arch, Arch::Qwen35 | Arch::Qwen35Moe | Arch::Qwen4) {
                 Some(Ssm {
                     d_conv: need("ssm.conv_kernel")?,
                     d_inner: need("ssm.inner_size")?,
@@ -427,6 +515,7 @@ impl Model {
             },
             rope_dims_swa: u("rope.dimension_count_swa").or(u("rope.dimension_count")).unwrap_or(head_dim),
             n_embd_per_layer: u("embedding_length_per_layer_input").unwrap_or(0),
+            hc: if arch == Arch::Qwen4 { u("hyper_connection.count").filter(|&n| n > 1).ok_or("qwen4exp needs hyper_connection.count > 1")? } else { 0 },
         };
         // which layers are gated delta-net layers: a bool array, or every layer but each `full_attention_interval`th
         let recurrent: Vec<bool> = match (hp.ssm, gguf.arch_key("attention.recurrent_layers").and_then(Value::as_array)) {
@@ -523,7 +612,7 @@ impl Model {
                 }
                 Ffn::Dense { gate, up, down }
             };
-            let gate_q = matches!(arch, Arch::Qwen35 | Arch::Qwen35Moe);
+            let gate_q = matches!(arch, Arch::Qwen35 | Arch::Qwen35Moe | Arch::Qwen4);
             let swa = match &swa_array {
                 Some(a) => a.get(i).copied().unwrap_or(false),
                 None => hp.window.is_some() && (i % swa_pattern) < swa_pattern - 1,
@@ -556,6 +645,7 @@ impl Model {
                     a: m.vec(&t("ssm_a"), nv)?,
                     norm: m.vec(&t("ssm_norm.weight"), ss.d_state)?,
                     out: m.mat(&t("ssm_out.weight"), n_embd, ss.d_inner)?,
+                    sig_gate: arch == Arch::Qwen4,
                 })
             } else {
                 None
@@ -577,15 +667,35 @@ impl Model {
             };
             let attn_norm = m.opt_vec(&t("attn_norm.weight"), n_embd)?;
             // Qwen 3.5 names its pre-FFN norm post_attention_norm
-            let post_is_ffn_norm = matches!(arch, Arch::Qwen35 | Arch::Qwen35Moe);
+            let post_is_ffn_norm = matches!(arch, Arch::Qwen35 | Arch::Qwen35Moe | Arch::Qwen4);
             let ffn_norm = if post_is_ffn_norm { m.opt_vec(&t("post_attention_norm.weight"), n_embd)? } else { m.opt_vec(&t("ffn_norm.weight"), n_embd)? };
-            if arch != Arch::Olmo2 && (attn_norm.is_none() || ffn_norm.is_none()) {
+            // the hyper-connection mixers do the norms (Qwen 4)
+            if !matches!(arch, Arch::Olmo2 | Arch::Qwen4) && (attn_norm.is_none() || ffn_norm.is_none()) {
                 return Err(format!("layer {i} has no attn_norm / ffn_norm"));
             }
             // Q/K norm per head, or over the whole vector (OLMo 2)
             let qn_len = gguf.tensor(&t("attn_q_norm.weight")).map(|x| x.n_elements() as usize);
             let full = qn_len == Some(q_dim) && q_dim != hd;
             let kv_src = (arch == Arch::Gemma4 && i >= n_kv_start && n_kv_start >= 2).then(|| n_kv_start - if swa { 2 } else { 1 });
+            let hc = if hp.hc > 0 {
+                Some(Box::new([m.hc_mix(&t("hc_attn"), hp.hc, n_embd)?, m.hc_mix(&t("hc_ffn"), hp.hc, n_embd)?]))
+            } else {
+                None
+            };
+            let qple = if arch == Arch::Qwen4 && gguf.tensor(&t("ple_key.weight")).is_some() {
+                let w = hp.hc * n_embd;
+                let kernel = need("ple.conv_kernel")?;
+                Some(Box::new(QPle {
+                    key: m.mat(&t("ple_key.weight"), w, n_embd)?,
+                    value: m.mat(&t("ple_value.weight"), n_embd, n_embd)?,
+                    norm_key: m.vec(&t("ple_norm_key.weight"), w)?,
+                    norm_query: m.vec(&t("ple_norm_query.weight"), w)?,
+                    norm_conv: m.vec(&t("ple_norm_conv.weight"), w)?,
+                    conv: m.vec(&t("ple_conv1d.weight"), kernel * w)?,
+                }))
+            } else {
+                None
+            };
             let ple = if hp.n_embd_per_layer > 0 && gguf.tensor(&t("inp_gate.weight")).is_some() {
                 let npl = hp.n_embd_per_layer;
                 Some(Ple { inp_gate: m.mat(&t("inp_gate.weight"), npl, n_embd)?, proj: m.mat(&t("proj.weight"), n_embd, npl)?, post_norm: m.vec(&t("post_norm.weight"), n_embd)? })
@@ -619,6 +729,8 @@ impl Model {
                 moe2,
                 out_scale: m.opt_vec(&t("layer_output_scale.weight"), 1)?.map_or(1.0, |v| v[0]),
                 ple,
+                hc,
+                qple,
             });
             if full {
                 qk_norm_full = true;
@@ -633,13 +745,37 @@ impl Model {
         if embd.cols != n_embd || output.cols != n_embd {
             return Err("embedding / output tensors don't match the embedding length".into());
         }
-        let output_norm = m.vec("output_norm.weight", n_embd)?;
+        // Qwen 4: the final hyper-connection mixer is the output norm
+        let hc_head = if hp.hc > 0 { Some(m.hc_mix("output_hc", hp.hc, n_embd)?) } else { None };
+        let output_norm = if hc_head.is_some() { Vec::new() } else { m.vec("output_norm.weight", n_embd)? };
+        let hash = if arch == Arch::Qwen4 && gguf.tensor("per_layer_token_embd.weight").is_some() {
+            let arr = |k: &str| -> Result<Vec<u64>> {
+                gguf.arch_key(k)
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0)).collect())
+                    .ok_or_else(|| format!("the file has no {arch_name}.{k}"))
+            };
+            let (ngram, per_gram) = (need("ple.ngram_size")?, need("ple.heads_per_ngram")?);
+            let heads = (ngram - 1) * per_gram;
+            let (mult, offsets, vocab) = (arr("ple.layer_multipliers")?, arr("ple.head_offsets")?, arr("ple.head_vocab_sizes")?);
+            let table = m.tref("per_layer_token_embd.weight")?;
+            let rows_needed = offsets.iter().zip(&vocab).map(|(o, v)| o + v).max().unwrap_or(0);
+            if !(2..=8).contains(&ngram) || mult.len() < ngram || offsets.len() < heads || vocab.len() < heads || vocab[..heads].contains(&0) {
+                return Err("odd n-gram hash settings".into());
+            }
+            if table.cols * heads != n_embd || (table.rows as u64) < rows_needed {
+                return Err("per_layer_token_embd has unexpected shape".into());
+            }
+            Some(PleHash { table, ngram, per_gram, eos: need("ple.eos_token_id")? as u32, mult, offsets, vocab, kernel: need("ple.conv_kernel")? })
+        } else {
+            None
+        };
         // frequency factors: Llama 3.1 rope_freqs, Phi-3 longrope (short factors: contexts within the original length)
         let rope_freqs = match m.opt_vec("rope_freqs.weight", hp.rope_dims / 2)? {
             Some(v) => Some(v),
             None => m.opt_vec("rope_factors_short.weight", hp.rope_dims / 2)?,
         };
-        let (ple_embd, ple_proj, ple_proj_norm) = if hp.n_embd_per_layer > 0 && gguf.tensor("per_layer_token_embd.weight").is_some() {
+        let (ple_embd, ple_proj, ple_proj_norm) = if arch == Arch::Gemma4 && hp.n_embd_per_layer > 0 && gguf.tensor("per_layer_token_embd.weight").is_some() {
             let w = hp.n_embd_per_layer * n_layer;
             let pe = m.tref("per_layer_token_embd.weight")?;
             if pe.cols != w || pe.rows != n_vocab {
@@ -695,6 +831,8 @@ impl Model {
             ple_embd,
             ple_proj,
             ple_proj_norm,
+            hc_head,
+            hash,
         })
     }
 
@@ -720,7 +858,7 @@ impl Model {
         let fits = |t: &TRef, free: u64| g.supports(t.ty) && (t.len as u64) <= free;
         let map = &self.map;
         let up = |t: &mut TRef, free: &mut u64| -> Result<()> {
-            let buf = g.upload(&map[t.start..t.start + t.len])?;
+            let buf = g.upload(map.bytes(t.start, t.len))?;
             t.dev = Some(DevMat { buf, offset: 0 });
             *free -= t.len as u64;
             Ok(())
@@ -924,7 +1062,7 @@ impl Model {
     }
 
     fn qm(&self, t: TRef) -> QMatrix<'_> {
-        QMatrix::new(t.ty, t.rows, t.cols, &self.map[t.start..t.start + t.len]).expect("checked when loading")
+        QMatrix::new(t.ty, t.rows, t.cols, self.map.bytes(t.start, t.len)).expect("checked when loading")
     }
 
     /// Bytes of weights.
@@ -935,7 +1073,7 @@ impl Model {
 
 struct Loader<'a> {
     g: &'a Gguf,
-    map: &'a [u8],
+    map: &'a Maps,
 }
 
 impl Loader<'_> {
@@ -951,8 +1089,8 @@ impl Loader<'_> {
         let rows = t.dims[1..].iter().product::<u64>() as usize;
         let start = (self.g.data_offset + t.offset) as usize;
         let len = t.n_bytes() as usize;
-        if start + len > self.map.len() {
-            return Err(format!("tensor \"{name}\" reaches past the end of the file"));
+        if self.map.get(start, len).is_none() {
+            return Err(format!("tensor \"{name}\" reaches past the end of its file"));
         }
         Ok(TRef { start, len, ty: t.ty, rows, cols, dev: None })
     }
@@ -971,8 +1109,29 @@ impl Loader<'_> {
             return Err(format!("tensor \"{name}\" has {} values, expected {len}", t.rows * t.cols));
         }
         let mut out = vec![0f32; len];
-        quant::dequantize(t.ty, &self.map[t.start..t.start + t.len], &mut out);
+        quant::dequantize(t.ty, self.map.bytes(t.start, t.len), &mut out);
         Ok(out)
+    }
+
+    /// A hyper-connection mixer `{p}_norm`, `{p}_down_inject` (or `{p}_down` and `{p}_inject`, or `{p}_down` alone)
+    /// and `{p}_up`.
+    fn hc_mix(&self, p: &str, hc: usize, ne: usize) -> Result<HcMix> {
+        let w = hc * ne;
+        let norm = self.vec(&format!("{p}_norm.weight"), w)?;
+        let up = self.tref(&format!("{p}_up.weight"))?;
+        let lr = up.cols;
+        let merged = format!("{p}_down_inject.weight");
+        let (down, inject) = if self.g.tensor(&merged).is_some() {
+            (self.mat(&merged, lr + hc, w)?, None)
+        } else {
+            let inj = format!("{p}_inject.weight");
+            let inject = if self.g.tensor(&inj).is_some() { Some(self.mat(&inj, hc, w)?) } else { None };
+            (self.mat(&format!("{p}_down.weight"), lr, w)?, inject)
+        };
+        if up.rows != w {
+            return Err(format!("{p}_up is {}x{}, expected {w}x{lr}", up.rows, up.cols));
+        }
+        Ok(HcMix { norm, down, lr, inject, up })
     }
 
     fn opt_vec(&self, name: &str, len: usize) -> Result<Option<Vec<f32>>> {
@@ -999,6 +1158,10 @@ pub struct Session<'m> {
     rec: Vec<Option<Rec>>,
     logits: Vec<f32>,
     gpu: Option<GpuSession>,
+    /// Qwen 4: every token so far (the hash embedding reads the ones before), and the hash branch's conv history:
+    /// per channel the last (kernel - 1) * ngram inputs, oldest first
+    toks: Vec<u32>,
+    ple_hist: Vec<f32>,
 }
 
 /// The running state of one gated delta-net layer.
@@ -1086,6 +1249,8 @@ impl<'m> Session<'m> {
             v_cache: (0..hp.n_layer).map(|l| vec![0.0; cache_len(l)]).collect(),
             rec: m.layers.iter().map(|l| l.gdn.as_ref().and(hp.ssm.as_ref()).map(Rec::new)).collect(),
             logits: vec![0.0; hp.n_vocab],
+            toks: Vec::new(),
+            ple_hist: m.hash.as_ref().map_or(Vec::new(), |h| vec![0.0; hp.hc * hp.n_embd * (h.kernel - 1) * h.ngram]),
         }
     }
 
@@ -1202,6 +1367,8 @@ impl<'m> Session<'m> {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.toks.clear();
+        self.ple_hist.fill(0.0);
         for r in self.rec.iter_mut().flatten() {
             r.conv.fill(0.0);
             r.s.fill(0.0);
@@ -1563,9 +1730,20 @@ impl<'m> Session<'m> {
                 if let Some(s) = m.emb_scale {
                     x.iter_mut().for_each(|v| *v *= s);
                 }
+                // hyper-connections (Qwen 4): the residual starts as hc copies of the embedding
+                if hp.hc > 0 {
+                    x = x.chunks_exact(ne).flat_map(|r| std::iter::repeat_n(r, hp.hc).flatten().copied()).collect();
+                }
                 x
             }
         };
+        if m.hash.is_some() {
+            self.toks.truncate(pos0);
+            self.toks.extend_from_slice(tokens);
+        }
+        // hyper-connections: each block's input and the weights its output goes back into the streams with
+        let mut cur = vec![0f32; if hp.hc > 0 { nb * ne } else { 0 }];
+        let mut inj = vec![0f32; nb * hp.hc];
         let mut xn = vec![0f32; ne];
         let mut acts: Vec<Act> = (0..nb).map(|_| Act::new(&[])).collect();
         let mut q_buf = vec![0f32; nb * q_max];
@@ -1631,7 +1809,17 @@ impl<'m> Session<'m> {
             let group = hp.n_head / layer.n_kv;
             let (q, k, v, att) = (&mut q_buf[..nb * q_dim], &mut k_buf[..nb * kv_dim], &mut v_buf[..nb * kv_dim], &mut att_buf[..nb * q_dim]);
             // attention
-            set_acts(&x, layer.attn_norm.as_deref(), eps, ne, &mut acts);
+            if let Some(p) = &layer.qple {
+                self.ple_pass(p, pos0, &mut x)?;
+                clock.lap("hash embedding");
+            }
+            match &layer.hc {
+                Some(hc) => {
+                    self.hc_mix(&hc[0], &x, &mut cur, &mut inj)?;
+                    set_acts(&cur, None, eps, ne, &mut acts);
+                }
+                None => set_acts(&x, layer.attn_norm.as_deref(), eps, ne, &mut acts),
+            }
             clock.lap("other");
             if let Some(g) = &layer.gdn {
                 self.gdn_pass(l, g, &acts, &mut o)?;
@@ -1750,10 +1938,18 @@ impl<'m> Session<'m> {
             if m.residual_scale != 1.0 {
                 o.iter_mut().for_each(|v| *v *= m.residual_scale);
             }
-            add(&mut x, Some(&o[..]));
-
-            // feed-forward
-            set_acts(&x, layer.ffn_norm.as_deref(), eps, ne, &mut acts);
+            match &layer.hc {
+                Some(hc) => {
+                    hc_combine(&mut x, &o, &inj, hp.hc);
+                    self.hc_mix(&hc[1], &x, &mut cur, &mut inj)?;
+                    set_acts(&cur, None, eps, ne, &mut acts);
+                }
+                None => {
+                    add(&mut x, Some(&o[..]));
+                    // feed-forward
+                    set_acts(&x, layer.ffn_norm.as_deref(), eps, ne, &mut acts);
+                }
+            }
             clock.lap("other");
             match &layer.ffn {
                 Ffn::Dense { gate, up, down } => {
@@ -1781,7 +1977,11 @@ impl<'m> Session<'m> {
             if m.residual_scale != 1.0 {
                 o.iter_mut().for_each(|v| *v *= m.residual_scale);
             }
-            add(&mut x, Some(&o[..]));
+            if layer.hc.is_some() {
+                hc_combine(&mut x, &o, &inj, hp.hc);
+            } else {
+                add(&mut x, Some(&o[..]));
+            }
             // Gemma 4: per-layer input branch, then the layer's output scale
             if let (Some(p), Some(pin)) = (&layer.ple, &ple_in) {
                 let tot = npl * m.layers.len();
@@ -1803,9 +2003,14 @@ impl<'m> Session<'m> {
                 x.iter_mut().for_each(|v| *v *= layer.out_scale);
             }
         }
-        // logits only for the last token
-        let last = &x[(nb - 1) * ne..];
-        ops::rms_norm(last, &m.output_norm, eps, &mut xn);
+        // logits only for the last token (Qwen 4: the final mixer is the output norm)
+        match &m.hc_head {
+            Some(h) => {
+                let w = hp.hc * ne;
+                self.hc_mix(h, &x[(nb - 1) * w..], &mut xn, &mut [])?;
+            }
+            None => ops::rms_norm(&x[(nb - 1) * ne..], &m.output_norm, eps, &mut xn),
+        }
         clock.lap("other");
         m.mm(m.output, &[&Act::new(&xn)], &mut self.logits)?;
         if m.logit_scale != 1.0 {
@@ -1844,6 +2049,131 @@ impl<'m> Session<'m> {
         }
         let refs: Vec<&Act> = hs.iter().collect();
         m.mm(down, &refs, out)
+    }
+
+    /// A hyper-connection mixer for the batch: `res` holds hc streams of n_embd per token. cur[b] = the mean over the
+    /// streams of xn * sigmoid(up(silu(down(xn) / hc))), xn = each stream RMS-normalised; inject[b] = the mixer's
+    /// inject values / hc (left alone when the mixer has none).
+    fn hc_mix(&self, mix: &HcMix, res: &[f32], cur: &mut [f32], inject: &mut [f32]) -> Result<()> {
+        let m = self.m;
+        let (ne, hc, eps) = (m.hp.n_embd, m.hp.hc, m.hp.eps);
+        let w = hc * ne;
+        let nb = res.len() / w;
+        let inv = 1.0 / hc as f32;
+        let mut xn = vec![0f32; nb * w];
+        for ((o, r), g) in xn.chunks_exact_mut(ne).zip(res.chunks_exact(ne)).zip(mix.norm.chunks_exact(ne).cycle()) {
+            ops::rms_norm(r, g, eps, o);
+        }
+        let mut acts: Vec<Act> = (0..nb).map(|_| Act::new(&[])).collect();
+        set_acts(&xn, None, 0.0, w, &mut acts);
+        let refs: Vec<&Act> = acts.iter().collect();
+        let rows = mix.down.rows;
+        let mut lo = vec![0f32; nb * rows];
+        m.mm(mix.down, &refs, &mut lo)?;
+        lo.iter_mut().for_each(|v| *v *= inv);
+        if let Some(t) = mix.inject {
+            m.mm(t, &refs, inject)?;
+            inject.iter_mut().for_each(|v| *v *= inv);
+        } else if rows > mix.lr {
+            for (dst, src) in inject.chunks_exact_mut(hc).zip(lo.chunks_exact(rows)) {
+                dst.copy_from_slice(&src[mix.lr..mix.lr + hc]);
+            }
+        }
+        let mut la: Vec<Act> = lo
+            .chunks_exact(rows)
+            .map(|r| {
+                let s: Vec<f32> = r[..mix.lr].iter().map(|&v| ops::silu(v)).collect();
+                Act::new(&s)
+            })
+            .collect();
+        la.shrink_to_fit();
+        let mut gate = vec![0f32; nb * w];
+        m.mm(mix.up, &la.iter().collect::<Vec<_>>(), &mut gate)?;
+        for b in 0..nb {
+            let c = &mut cur[b * ne..(b + 1) * ne];
+            c.fill(0.0);
+            for s in 0..hc {
+                let at = b * w + s * ne;
+                for ((cv, x), g) in c.iter_mut().zip(&xn[at..at + ne]).zip(&gate[at..at + ne]) {
+                    *cv += x / (1.0 + (-g).exp());
+                }
+            }
+            c.iter_mut().for_each(|v| *v *= inv);
+        }
+        Ok(())
+    }
+
+    /// Qwen 4's hash embedding for the batch (tokens self.toks[pos0..]), added to the streams `x`: per token, the
+    /// table rows its n-gram hashes pick give e; key = norm(K e) per stream, value = V e; stream s gets
+    /// value * sigmoid(signed sqrt(key_s . norm(x_s) / sqrt(n_embd))), plus silu of a causal conv (taps `ngram`
+    /// tokens apart) over the normalised gated values.
+    fn ple_pass(&mut self, p: &QPle, pos0: usize, x: &mut [f32]) -> Result<()> {
+        let m = self.m;
+        let h = m.hash.as_ref().ok_or("no hash table")?;
+        let (ne, hc, eps) = (m.hp.n_embd, m.hp.hc, m.hp.eps);
+        let w = hc * ne;
+        let nb = x.len() / w;
+        let heads = (h.ngram - 1) * h.per_gram;
+        let dim = h.table.cols;
+        // the rows of the table and their values
+        let mut emb = vec![0f32; nb * heads * dim];
+        let mut rows = vec![0usize; heads];
+        let tq = m.qm(h.table);
+        for b in 0..nb {
+            hash_rows(h, &self.toks, pos0 + b, &mut rows);
+            for (k, &r) in rows.iter().enumerate() {
+                let at = (b * heads + k) * dim;
+                tq.row_f32(r, &mut emb[at..at + dim]);
+            }
+        }
+        let ea: Vec<Act> = emb.chunks_exact(heads * dim).map(Act::new).collect();
+        let refs: Vec<&Act> = ea.iter().collect();
+        let mut key = vec![0f32; nb * w];
+        let mut value = vec![0f32; nb * ne];
+        m.mm(p.key, &refs, &mut key)?;
+        m.mm(p.value, &refs, &mut value)?;
+        // gated values (added to the streams) and their normalised copy (the conv's input)
+        let mut gated = vec![0f32; nb * w];
+        let mut normed = vec![0f32; nb * w];
+        let (mut kn, mut qn) = (vec![0f32; ne], vec![0f32; ne]);
+        let isq = 1.0 / (ne as f32).sqrt();
+        for b in 0..nb {
+            for s in 0..hc {
+                let at = b * w + s * ne;
+                let ws = s * ne..(s + 1) * ne;
+                ops::rms_norm(&key[at..at + ne], &p.norm_key[ws.clone()], eps, &mut kn);
+                ops::rms_norm(&x[at..at + ne], &p.norm_query[ws.clone()], eps, &mut qn);
+                let sc = kn.iter().zip(&qn).map(|(a, c)| a * c).sum::<f32>() * isq;
+                // ggml_sgn: 0 for 0
+                let sgn = if sc > 0.0 { 1.0 } else if sc < 0.0 { -1.0 } else { 0.0 };
+                let g = 1.0 / (1.0 + (-(sgn * sc.abs().max(1e-6).sqrt())).exp());
+                for (o, v) in gated[at..at + ne].iter_mut().zip(&value[b * ne..(b + 1) * ne]) {
+                    *o = v * g;
+                }
+                ops::rms_norm(&gated[at..at + ne], &p.norm_conv[ws], eps, &mut normed[at..at + ne]);
+            }
+        }
+        // causal depthwise conv per channel over [history | this batch], taps spaced ngram tokens apart
+        let (kern, dil) = (h.kernel, h.ngram);
+        let hl = (kern - 1) * dil;
+        let mut seq = vec![0f32; hl + nb];
+        for c in 0..w {
+            let hist = &mut self.ple_hist[c * hl..(c + 1) * hl];
+            seq[..hl].copy_from_slice(hist);
+            for b in 0..nb {
+                seq[hl + b] = normed[b * w + c];
+            }
+            let taps = &p.conv[c * kern..(c + 1) * kern];
+            for b in 0..nb {
+                let mut acc = 0f32;
+                for (k, wv) in taps.iter().enumerate() {
+                    acc += wv * seq[hl + b - (kern - 1 - k) * dil];
+                }
+                x[b * w + c] += gated[b * w + c] + ops::silu(acc);
+            }
+            hist.copy_from_slice(&seq[nb..nb + hl]);
+        }
+        Ok(())
     }
 
     /// One gated delta-net layer for the batch (tokens in order; heads in parallel): out[b] = the layer's output for
@@ -1940,11 +2270,11 @@ impl<'m> Session<'m> {
                 }
             });
         }
-        // gated RMS norm per value head: norm(y) * silu(z)
+        // gated RMS norm per value head: norm(y) * silu(z) (Qwen 4: * sigmoid(z))
         for (yh, zh) in y.chunks_exact_mut(d).zip(z.chunks_exact(d)) {
             ops::rms_norm_inplace(yh, &g.norm, eps);
             for (yv, zv) in yh.iter_mut().zip(zh) {
-                *yv *= ops::silu(*zv);
+                *yv *= if g.sig_gate { 1.0 / (1.0 + (-zv).exp()) } else { ops::silu(*zv) };
             }
         }
         let mut ya: Vec<Act> = (0..nb).map(|_| Act::new(&[])).collect();
@@ -2199,6 +2529,41 @@ fn set_acts(x: &[f32], w: Option<&[f32]>, eps: f32, ne: usize, acts: &mut [Act])
             None => a.set(row),
         }
     });
+}
+
+/// Hyper-connections: the block's output `o` goes into every stream s of `x`, times 2 sigmoid(inject_s).
+fn hc_combine(x: &mut [f32], o: &[f32], inject: &[f32], hc: usize) {
+    let ne = o.len() / (inject.len() / hc);
+    for ((xs, ob), ib) in x.chunks_exact_mut(hc * ne).zip(o.chunks_exact(ne)).zip(inject.chunks_exact(hc)) {
+        for (st, &iv) in xs.chunks_exact_mut(ne).zip(ib) {
+            let wv = 2.0 / (1.0 + (-iv).exp());
+            st.iter_mut().zip(ob).for_each(|(a, v)| *a += v * wv);
+        }
+    }
+}
+
+/// The table rows of token `at`'s n-gram hashes (Qwen 4): ctx = this token and the ngram - 1 before it (an EOS
+/// before it, or the start of the text, cuts the window: those read as EOS); for n = 2..=ngram,
+/// mixed = xor of ctx[j] * mult[j] (j < n, wrapping u64), and head i of that n-gram reads row mixed % vocab_i + offset_i.
+fn hash_rows(h: &PleHash, toks: &[u32], at: usize, out: &mut [usize]) {
+    let mut ctx = [0u64; 8];
+    ctx[0] = toks[at] as u64;
+    let mut cut = false;
+    for s in 1..h.ngram {
+        let t = if cut || at < s { None } else { Some(toks[at - s]) };
+        cut = cut || t.is_none_or(|t| t == h.eos);
+        ctx[s] = if cut { h.eos as u64 } else { t.unwrap_or(0) as u64 };
+    }
+    for n in 2..=h.ngram {
+        let mut mixed = ctx[0].wrapping_mul(h.mult[0]);
+        for j in 1..n {
+            mixed ^= ctx[j].wrapping_mul(h.mult[j]);
+        }
+        for g in 0..h.per_gram {
+            let i = (n - 2) * h.per_gram + g;
+            out[i] = (mixed % h.vocab[i] + h.offsets[i]) as usize;
+        }
+    }
 }
 
 fn add(x: &mut [f32], b: Option<&[f32]>) {
