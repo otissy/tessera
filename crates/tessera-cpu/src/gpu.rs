@@ -144,6 +144,18 @@ pub trait Graph {
     fn flush(&self) -> Result<(), String> {
         Ok(())
     }
+    /// Whether `attention` (and the unfused q/k norm and rope) handle heads of `hd` values.
+    fn attn_hd_ok(&self, hd: usize) -> bool {
+        hd <= 256
+    }
+    /// Whether `scale` is there.
+    fn can_scale(&self) -> bool {
+        false
+    }
+    /// x *= s (`n` values)
+    fn scale(&self, _x: DevF, _s: f32, _n: usize) -> Result<(), String> {
+        Err("this GPU backend has no scale kernel".into())
+    }
     fn store_kv(&self, src: DevF, cache: DevF, n: usize, pos0: usize, total: usize) -> Result<(), String>;
     /// x += y, then out = rms_norm(x) * w (`rows` rows of `n`).
     #[allow(clippy::too_many_arguments)]

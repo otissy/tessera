@@ -548,6 +548,8 @@ MVQ(q6_k, 210, 256)
 // attention, faster layout: 4 warps per (head, token); each warp scores keys t = warp, warp+4, ... with its 32 lanes
 // splitting the head's dimensions (reads of a key row line up), softmax over the block, then threads take output
 // dimensions and walk the values in order (reads line up again).
+// MAXHD: the largest head size the query copy in shared memory holds (Gemma 4's full layers: 512).
+template <int MAXHD>
 __device__ __forceinline__ void attention2_at(const float* q, const float* kc, const float* vc, float* out, float* scratch,
                                               int n_head, int group, int hd, int kv_dim, int pos0, int window, float scale, int n_ctx) {
     int h = blockIdx.x, b = blockIdx.y, kh = h / group;
@@ -558,7 +560,7 @@ __device__ __forceinline__ void attention2_at(const float* q, const float* kc, c
     const float* qh = q + ((size_t)b * n_head + h) * hd;
     float* sc = scratch + ((size_t)b * n_head + h) * n_ctx;
     __shared__ float red[32];
-    __shared__ float qs[256];
+    __shared__ float qs[MAXHD];
     for (int d = threadIdx.x; d < hd; d += blockDim.x) qs[d] = qh[d];
     __syncthreads();
     float mx = -1e30f;
@@ -608,12 +610,24 @@ __device__ __forceinline__ void attention2_at(const float* q, const float* kc, c
 
 extern "C" __global__ void attention2(const float* q, const float* kc, const float* vc, float* out, float* scratch,
                                       int n_head, int group, int hd, int kv_dim, int pos0, int window, float scale, int n_ctx) {
-    attention2_at(q, kc, vc, out, scratch, n_head, group, hd, kv_dim, pos0, window, scale, n_ctx);
+    attention2_at<256>(q, kc, vc, out, scratch, n_head, group, hd, kv_dim, pos0, window, scale, n_ctx);
 }
 
 extern "C" __global__ void attention2_x(const float* q, const float* kc, const float* vc, float* out, float* scratch,
                                         int n_head, int group, int hd, int kv_dim, int pos0, const int* pp, int window, float scale, int n_ctx) {
-    attention2_at(q, kc, vc, out, scratch, n_head, group, hd, kv_dim, pp ? *pp : pos0, window, scale, n_ctx);
+    attention2_at<256>(q, kc, vc, out, scratch, n_head, group, hd, kv_dim, pp ? *pp : pos0, window, scale, n_ctx);
+}
+
+// heads of up to 512 values (Gemma 4's full-attention layers)
+extern "C" __global__ void attention2_x512(const float* q, const float* kc, const float* vc, float* out, float* scratch,
+                                           int n_head, int group, int hd, int kv_dim, int pos0, const int* pp, int window, float scale, int n_ctx) {
+    attention2_at<512>(q, kc, vc, out, scratch, n_head, group, hd, kv_dim, pp ? *pp : pos0, window, scale, n_ctx);
+}
+
+// x[i] *= s (Gemma 4's per-layer output scale)
+extern "C" __global__ void scale(float* x, float s, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] *= s;
 }
 
 // ---- the key/value cache: f32 or f16 ----

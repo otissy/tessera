@@ -433,7 +433,7 @@ impl Cuda {
                 "flash_decode2_128", "flash_decode2_256", "flash_decode2_h_64", "flash_decode2_h_128", "flash_decode2_h_256",
                 "mvq_glu_q8_q8_0", "mvq_glu_q8_q4_0", "mvq_glu_q8_q4_k", "mvq_glu_q8_q5_k", "mvq_glu_q8_q6_k", "gdn_conv", "gdn_rec_64", "gdn_rec_128",
                 "gdn_rec_256", "gdn_norm", "split_gate", "mul_sigmoid", "gdn_conv_par", "gdn_hist", "gdn_qknorm", "gdn_rec2_64",
-                "gdn_rec2_128", "gdn_rec2_256",
+                "gdn_rec2_128", "gdn_rec2_256", "attention2_x512", "scale",
             ] {
                 let mut f = std::ptr::null_mut();
                 let kn = std::ffi::CString::new(k).unwrap();
@@ -1005,6 +1005,14 @@ impl Graph for Cuda {
             }
         }
         let a = Args::new().p(q).p(kc).p(vc).p(out).p(scratch).i(n_head as i32).i(group as i32).i(hd as i32).i(kv_dim as i32).i(pos0 as i32);
+        if hd > 256 {
+            // wide heads (Gemma 4's full layers): the variant whose query copy holds 512 values
+            if hd > 512 {
+                return Err(format!("no attention kernel for head size {hd}"));
+            }
+            let f = self.op("attention2_x512")?;
+            return self.launch(f, (n_head as u32, nb as u32), 128, a.p(self.pos_ptr(pos0)).i(window as i32).f(scale).i(n_ctx as i32));
+        }
         let (f, a) = match self.op("attention2_x") {
             Ok(f) => (f, a.p(self.pos_ptr(pos0))),
             Err(_) => {
@@ -1017,6 +1025,18 @@ impl Graph for Cuda {
 
     fn add(&self, x: DevF, y: DevF, n: usize) -> Result<(), String> {
         self.launch(self.op("add")?, ((n as u32).div_ceil(256), 1), 256, Args::new().p(x).p(y).i(n as i32))
+    }
+
+    fn attn_hd_ok(&self, hd: usize) -> bool {
+        hd <= 256 || (hd <= 512 && self.op("attention2_x512").is_ok())
+    }
+
+    fn can_scale(&self) -> bool {
+        self.op("scale").is_ok()
+    }
+
+    fn scale(&self, x: DevF, s: f32, n: usize) -> Result<(), String> {
+        self.launch(self.op("scale")?, ((n as u32).div_ceil(256), 1), 256, Args::new().p(x).f(s).i(n as i32))
     }
 
     fn add_bias(&self, x: DevF, bias: DevF, n: usize, total: usize) -> Result<(), String> {
