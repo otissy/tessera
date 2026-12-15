@@ -107,8 +107,11 @@ pub struct QkvPost {
     /// RMS norm weights (head_dim values) applied per head
     pub q_norm: Option<DevF>,
     pub k_norm: Option<DevF>,
+    /// V normalised per head too, without a weight (Gemma 4)
+    pub v_norm: bool,
     pub nb: usize,
     pub n_head: usize,
+    /// 0: only the query (a layer that reads another layer's cache)
     pub n_kv: usize,
     pub hd: usize,
     /// rotated values per head; 0 = no rope on this layer
@@ -120,6 +123,44 @@ pub struct QkvPost {
     pub neox: bool,
     pub mscale: f32,
     pub eps: f32,
+}
+
+/// From one branch's output to the next branch's input, for `rows` rows of `n` values (see `Graph::norm_chain`).
+#[derive(Clone, Copy, Debug)]
+pub struct NormChain {
+    /// the residual stream, updated in place
+    pub x: DevF,
+    /// a branch's output to add to it (overwritten when `y_norm` is given)
+    pub y: Option<DevF>,
+    /// RMS norm weight for `y` before the add (Gemma)
+    pub y_norm: Option<DevF>,
+    /// x is multiplied by this after the add (1: not)
+    pub scale: f32,
+    /// the next branch's RMS norm: weight and output
+    pub norm: Option<(DevF, DevF)>,
+    pub n: usize,
+    pub rows: usize,
+    pub eps: f32,
+}
+
+/// `Graph::norm_chain` one step at a time.
+pub fn norm_chain_steps<G: Graph + ?Sized>(g: &G, p: &NormChain) -> Result<(), String> {
+    if let Some(y) = p.y {
+        if let Some(w) = p.y_norm {
+            g.rms_norm(y, w, y, p.n, p.rows, p.eps)?;
+        }
+        match p.norm {
+            Some((w, out)) if p.scale == 1.0 => return g.add_rms_norm(p.x, y, w, out, p.n, p.rows, p.eps),
+            _ => g.add(p.x, y, p.n * p.rows)?,
+        }
+    }
+    if p.scale != 1.0 {
+        g.scale(p.x, p.scale, p.n * p.rows)?;
+    }
+    match p.norm {
+        Some((w, out)) => g.rms_norm(p.x, w, out, p.n, p.rows, p.eps),
+        None => Ok(()),
+    }
 }
 
 /// Operations on GPU-resident activations: a forward pass queues them all and waits once, at `read`.
@@ -176,6 +217,16 @@ pub trait Graph {
     fn add_rms_norm(&self, x: DevF, y: DevF, w: DevF, out: DevF, n: usize, rows: usize, eps: f32) -> Result<(), String> {
         self.add(x, y, n * rows)?;
         self.rms_norm(x, w, out, n, rows, eps)
+    }
+    /// x = (x + norm(y) * y_norm) * scale, then out = norm(x) * w: what lies between two branches of a layer, in as
+    /// few steps as the backend can.
+    fn norm_chain(&self, p: &NormChain) -> Result<(), String> {
+        norm_chain_steps(self, p)
+    }
+    /// One token: y = act(W x) * u in one step (`rows` values). False: not supported, do it in steps.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_glu_row(&self, _w: (DevMat, GgmlType), _rows: usize, _cols: usize, _x: DevF, _u: DevF, _y: DevF, _nb: usize, _gelu: bool) -> Result<bool, String> {
+        Ok(false)
     }
     /// Up to three products of the same input in one step (q, k and v). False: not supported, do them one by one.
     #[allow(clippy::too_many_arguments)]

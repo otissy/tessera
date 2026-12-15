@@ -8,7 +8,7 @@ pub mod sample;
 
 use std::path::Path;
 use std::sync::Arc;
-use tessera_cpu::gpu::{Backend, DevF, DevMat, GdnPass, MoePass, QkvPost};
+use tessera_cpu::gpu::{Backend, DevF, DevMat, GdnPass, MoePass, NormChain, QkvPost};
 use tessera_cpu::ops::{self, QMatrix};
 use tessera_cpu::pool::SharedMut;
 use tessera_cpu::qdot::Act;
@@ -1657,8 +1657,14 @@ impl<'m> Session<'m> {
         let neox = m.arch.neox();
         let mm = |t: TRef, x: DevF, y: DevF| gr.matmul(t.dev.expect("on the GPU"), t.ty, t.rows, t.cols, x, y, nb);
         let on_gpu3 = |sh: &Shared| [sh.gate, sh.up, sh.down].iter().all(|t| t.dev.is_some());
-        // the residual add that ends a layer is done together with the next norm
-        let mut pending_add = false;
+        // what ends a layer (the norm of the last branch's output, the residual add, the output scale) is done together
+        // with the next norm: (the branch's norm weight, the scale)
+        let mut pending: Option<(Option<DevF>, f32)> = None;
+        // x = (x + norm(o) * y_norm) * scale, then norm(x) * w into xn
+        let chain = |y: Option<(Option<DevF>, f32)>, norm: Option<(DevF, DevF)>| {
+            let (y, (y_norm, scale)) = (y.map(|_| s.o), y.unwrap_or((None, 1.0)));
+            gr.norm_chain(&NormChain { x: s.x, y, y_norm, scale, norm, n: ne, rows: nb, eps })
+        };
         // Gemma 4: per-layer inputs = norm(projection of the embeddings) + the token table's rows (written in)
         if let (Some(gp), Some(PleBufs { inp, rows: Some(rows), .. })) = (&gm.ple, &s.ple) {
             let (npl, nl) = (hp.n_embd_per_layer, m.layers.len());
@@ -1688,11 +1694,7 @@ impl<'m> Session<'m> {
                 if seg.is_some() {
                     gr.begin()?;
                 }
-                if pending_add {
-                    gr.add_rms_norm(s.x, s.o, gl.attn_norm, s.xn, ne, nb, eps)?;
-                } else {
-                    gr.rms_norm(s.x, gl.attn_norm, s.xn, ne, nb, eps)?;
-                }
+                chain(pending.take(), Some((gl.attn_norm, s.xn)))?;
                 let d3 = |t: &TRef| (t.dev.expect("on the GPU"), t.ty, t.rows);
                 if let (Some(gd), Some(ggl)) = (&layer.gdn, &gl.gdn) {
                     // gated delta-net layer: products, then conv + delta rule + gated norm, then the output product
@@ -1742,18 +1744,9 @@ impl<'m> Session<'m> {
                     mm(layer.wv, s.xn, s.v)?;
                 }
                 let (base, pscale) = if layer.swa { (hp.rope_base_swa, 1.0) } else { (hp.rope_base, hp.rope_pos_scale) };
-                if layer.kv_src.is_some() {
-                    if let Some(w) = gl.q_norm {
-                        gr.rms_norm(s.q, w, s.q, hd, nb * hp.n_head, eps)?;
-                    }
-                    if layer.rope {
-                        gr.rope(s.q, nb, hp.n_head, hd, n_rot, pos0, pscale, base, rf, neox, hp.rope_mscale)?;
-                    }
-                } else {
-                    // Gemma 4: V normalised per head without a weight (before it is stored)
-                    if layer.v_norm {
-                        gr.rms_norm(s.v, gm.ones.ok_or("no V-norm weight")?, s.v, hd, nb * n_kv, eps)?;
-                    }
+                {
+                    // (a layer that reads another layer's cache has only the query here)
+                    let own_kv = layer.kv_src.is_none();
                     let post = QkvPost {
                         q: s.q,
                         k: s.k,
@@ -1765,9 +1758,10 @@ impl<'m> Session<'m> {
                         bv: gl.bv,
                         q_norm: gl.q_norm,
                         k_norm: gl.k_norm,
+                        v_norm: layer.v_norm,
                         nb,
                         n_head: hp.n_head,
-                        n_kv,
+                        n_kv: if own_kv { n_kv } else { 0 },
                         hd,
                         n_dims: if layer.rope { n_rot } else { 0 },
                         pos0,
@@ -1782,24 +1776,32 @@ impl<'m> Session<'m> {
                         if let Some(b) = gl.bq {
                             gr.add_bias(s.q, b, q_dim, nb * q_dim)?;
                         }
-                        if let Some(b) = gl.bk {
-                            gr.add_bias(s.k, b, kv_dim, nb * kv_dim)?;
-                        }
-                        if let Some(b) = gl.bv {
-                            gr.add_bias(s.v, b, kv_dim, nb * kv_dim)?;
-                        }
                         if let Some(w) = gl.q_norm {
                             gr.rms_norm(s.q, w, s.q, hd, nb * hp.n_head, eps)?;
                         }
-                        if let Some(w) = gl.k_norm {
-                            gr.rms_norm(s.k, w, s.k, hd, nb * n_kv, eps)?;
-                        }
                         if layer.rope {
                             gr.rope(s.q, nb, hp.n_head, hd, n_rot, pos0, pscale, base, rf, neox, hp.rope_mscale)?;
-                            gr.rope(s.k, nb, n_kv, hd, n_rot, pos0, pscale, base, rf, neox, hp.rope_mscale)?;
                         }
-                        gr.store_kv(s.k, s.kc[l], kv_dim, pos0, nb * kv_dim)?;
-                        gr.store_kv(s.v, s.vc[l], kv_dim, pos0, nb * kv_dim)?;
+                        if own_kv {
+                            if let Some(b) = gl.bk {
+                                gr.add_bias(s.k, b, kv_dim, nb * kv_dim)?;
+                            }
+                            if let Some(b) = gl.bv {
+                                gr.add_bias(s.v, b, kv_dim, nb * kv_dim)?;
+                            }
+                            // Gemma 4: V normalised per head without a weight
+                            if layer.v_norm {
+                                gr.rms_norm(s.v, gm.ones.ok_or("no V-norm weight")?, s.v, hd, nb * n_kv, eps)?;
+                            }
+                            if let Some(w) = gl.k_norm {
+                                gr.rms_norm(s.k, w, s.k, hd, nb * n_kv, eps)?;
+                            }
+                            if layer.rope {
+                                gr.rope(s.k, nb, n_kv, hd, n_rot, pos0, pscale, base, rf, neox, hp.rope_mscale)?;
+                            }
+                            gr.store_kv(s.k, s.kc[l], kv_dim, pos0, nb * kv_dim)?;
+                            gr.store_kv(s.v, s.vc[l], kv_dim, pos0, nb * kv_dim)?;
+                        }
                     }
                 }
                 let window = if layer.swa { hp.window.unwrap_or(0) } else { 0 };
@@ -1811,10 +1813,7 @@ impl<'m> Session<'m> {
                 }
                 mm(layer.wo, s.att, s.o)?;
                 }
-                if let Some(w) = gl.attn_post {
-                    gr.rms_norm(s.o, w, s.o, ne, nb, eps)?;
-                }
-                gr.add_rms_norm(s.x, s.o, gl.ffn_norm, s.xn, ne, nb, eps)?;
+                chain(Some((gl.attn_post, 1.0)), Some((gl.ffn_norm, s.xn)))?;
                 if let Some(k) = seg {
                     gr.end(k)?;
                 }
@@ -1892,38 +1891,32 @@ impl<'m> Session<'m> {
                     })?;
                 }
             }
-            if let Some(w) = gl.ffn_post {
-                gr.rms_norm(s.o, w, s.o, ne, nb, eps)?;
-            }
-            pending_add = true;
-            // Gemma 4: per-layer input branch on the new residual, then the layer's output scale
-            if gl.ple_norm.is_some() || layer.out_scale != 1.0 {
-                gr.add(s.x, s.o, nb * ne)?;
-                pending_add = false;
-                if let (Some(p), Some(pn), Some(pb)) = (&layer.ple, gl.ple_norm, &s.ple) {
-                    let (npl, pg) = (hp.n_embd_per_layer, pb.gate);
+            pending = Some((gl.ffn_post, layer.out_scale));
+            // Gemma 4: per-layer input branch on the new residual (the layer's output scale comes after it)
+            if let (Some(p), Some(pn), Some(pb)) = (&layer.ple, gl.ple_norm, &s.ple) {
+                chain(Some((gl.ffn_post, 1.0)), None)?;
+                // gelu(gate) * this layer's slice of each token's inputs
+                let (npl, pg) = (hp.n_embd_per_layer, pb.gate);
+                let u = pb.inp + (l * npl * 4) as u64;
+                if !gr.matmul_glu_row(dev(&p.inp_gate), npl, ne, s.x, u, pg, nb, true)? {
                     mm(p.inp_gate, s.x, pg)?;
-                    // gelu(gate) * this layer's slice of each token's inputs
-                    gr.glu_rows(pg, pb.inp + (l * npl * 4) as u64, npl, nb, npl * m.layers.len(), true)?;
-                    mm(p.proj, pg, s.o)?;
-                    gr.rms_norm(s.o, pn, s.o, ne, nb, eps)?;
-                    gr.add(s.x, s.o, nb * ne)?;
+                    gr.glu_rows(pg, u, npl, nb, npl * m.layers.len(), true)?;
                 }
-                if layer.out_scale != 1.0 {
-                    gr.scale(s.x, layer.out_scale, nb * ne)?;
-                }
+                mm(p.proj, pg, s.o)?;
+                pending = Some((Some(pn), layer.out_scale));
             }
         }
-        if pending_add && (partial || nb > 1) {
-            gr.add(s.x, s.o, nb * ne)?;
-            pending_add = false;
+        if partial || nb > 1 {
+            if let Some(p) = pending.take() {
+                chain(Some(p), None)?;
+            }
         }
         if !partial {
             let last = s.x + ((nb - 1) * ne * 4) as u64;
-            if pending_add {
-                gr.add_rms_norm(last, s.o, gm.output_norm, s.xn, ne, 1, eps)?;
-            } else {
-                gr.rms_norm(last, gm.output_norm, s.xn, ne, 1, eps)?;
+            match pending.take() {
+                // (one token: its row is the last one)
+                Some(p) => chain(Some(p), Some((gm.output_norm, s.xn)))?,
+                None => gr.rms_norm(last, gm.output_norm, s.xn, ne, 1, eps)?,
             }
             gr.matmul(m.output.dev.expect("on the GPU"), m.output.ty, m.output.rows, m.output.cols, s.xn, s.logits, 1)?;
         }

@@ -141,8 +141,6 @@ __device__ void matvec(const u8* __restrict__ w, const float* __restrict__ x, fl
 #define KERNEL(name, T) \
     extern "C" __global__ void mv_##name(const u8* w, const float* x, float* y, int rows, int cols) { matvec<T>(w, x, y, rows, cols); }
 
-KERNEL(f32, F32)
-KERNEL(f16, F16)
 KERNEL(bf16, BF16)
 KERNEL(q4_0, Q4_0)
 KERNEL(q4_1, Q4_1)
@@ -156,6 +154,60 @@ KERNEL(q4_k, Q4_K)
 KERNEL(q5_k, Q5_K)
 KERNEL(q6_k, Q6_K)
 KERNEL(iq4_xs, IQ4_XS)
+
+// F32 and F16 rows, 16 bytes of weights per load (one load per value spends the time on load instructions, not on
+// memory). Rows that don't fit the pattern take the generic path.
+__device__ __forceinline__ float lanes_sum(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffff, v, o);
+    return v;
+}
+__device__ __forceinline__ float dot_f32(const u8* r, const float* x, int cols, int lane) {
+    float s = 0.f;
+    if (((cols & 3) | ((size_t)r & 15) | ((size_t)x & 15)) == 0) {
+        for (int i = 4 * lane; i < cols; i += 128) {
+            const float4 a = *(const float4*)(r + (size_t)i * 4), b = *(const float4*)(x + i);
+            s += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        }
+    } else {
+        for (int i = lane; i < cols; i += 32) s += F32::get(r + (size_t)i * 4, 0) * x[i];
+    }
+    return lanes_sum(s);
+}
+__device__ __forceinline__ float dot_f16(const u8* r, const float* x, int cols, int lane) {
+    float s = 0.f;
+    if (((cols & 7) | ((size_t)r & 15) | ((size_t)x & 15)) == 0) {
+        for (int i = 8 * lane; i < cols; i += 256) {
+            const uint4 w = *(const uint4*)(r + (size_t)i * 2);
+            const float4 b = *(const float4*)(x + i), c = *(const float4*)(x + i + 4);
+            const __half2* h = (const __half2*)&w;
+            const float2 h0 = __half22float2(h[0]), h1 = __half22float2(h[1]), h2 = __half22float2(h[2]), h3 = __half22float2(h[3]);
+            s += h0.x * b.x + h0.y * b.y + h1.x * b.z + h1.y * b.w + h2.x * c.x + h2.y * c.y + h3.x * c.z + h3.y * c.w;
+        }
+    } else {
+        for (int i = lane; i < cols; i += 32) s += F16::get(r + (size_t)i * 2, 0) * x[i];
+    }
+    return lanes_sum(s);
+}
+__device__ __forceinline__ float act(float x, int gelu) {
+    return gelu ? 0.5f * x * (1.f + tanhf(0.7978846f * x * (1.f + 0.044715f * x * x))) : x / (1.f + __expf(-x));
+}
+// mv_glu_row_<type>: one token, y[r] = act(W[r] . x) * u[r] (Gemma 4's per-layer input gate)
+#define KERNEL_FLOAT(name, TS)                                                                                             \
+    extern "C" __global__ void mv_##name(const u8* w, const float* x, float* y, int rows, int cols) {                      \
+        const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31, b = blockIdx.y;   \
+        if (row >= rows) return;                                                                                            \
+        const float s = dot_##name(w + (size_t)row * cols * TS, x + (size_t)b * cols, cols, lane);                          \
+        if (lane == 0) y[(size_t)b * rows + row] = s;                                                                       \
+    }                                                                                                                       \
+    extern "C" __global__ void mv_glu_row_##name(const u8* w, const float* x, const float* u, float* y, int rows, int cols, \
+                                                 int gelu) {                                                                \
+        const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;                     \
+        if (row >= rows) return;                                                                                            \
+        const float s = dot_##name(w + (size_t)row * cols * TS, x, cols, lane);                                             \
+        if (lane == 0) y[row] = act(s, gelu) * u[row];                                                                      \
+    }
+KERNEL_FLOAT(f32, 4)
+KERNEL_FLOAT(f16, 2)
 
 // ---- the rest of a layer, so activations stay on the GPU (one sync per forward pass) ----
 
@@ -393,37 +445,210 @@ FAST(q5_k, D5_K)
 FAST(q6_k, D6_K)
 
 // ---- single-token products with 8-bit activations and dp4a (4 byte products per instruction) ----
-// quantize_q8: x (n floats) -> xq (n int8) + xd (n/32 scales), one warp per 32 values.
-extern "C" __global__ void quantize_q8(const float* x, signed char* xq, float* xd, int n) {
-    int blk = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    int lane = threadIdx.x & 31;
-    if (blk * 32 >= n) return;
-    float v = x[blk * 32 + lane];
+// The 8-bit copy of an activation row: xq (n int8) and xd, two floats per 32 values: the scale d, and d * (sum of the
+// 32 int8 values), which is all the minimum of a Q4_K / Q5_K sub-block needs.
+__device__ __forceinline__ void quantize_group(float v, bool ok, int lane, signed char* xq, float* xd) {
     float a = fabsf(v);
     for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
-    float d = a / 127.f;
-    xq[blk * 32 + lane] = (signed char)(d == 0.f ? 0 : __float2int_rn(v / d));
-    if (lane == 0) xd[blk] = d;
+    const float d = a / 127.f;
+    int q = d == 0.f ? 0 : __float2int_rn(v / d);
+    if (ok) *xq = (signed char)q;
+    for (int o = 16; o > 0; o >>= 1) q += __shfl_down_sync(0xffffffff, q, o);
+    if (lane == 0 && ok) {
+        xd[0] = d;
+        xd[1] = d * (float)q;
+    }
+}
+// quantize_q8: x (n floats) -> xq, xd, one warp per 32 values.
+extern "C" __global__ void quantize_q8(const float* x, signed char* xq, float* xd, int n) {
+    const int blk = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (blk * 32 >= n) return;
+    quantize_group(x[blk * 32 + lane], true, lane, xq + blk * 32 + lane, xd + 2 * blk);
 }
 
-__device__ __forceinline__ int ld16x2(const u8* p) {  // 4 bytes from a 2-aligned address
-    const unsigned short* h = (const unsigned short*)p;
-    return (int)((unsigned)h[0] | ((unsigned)h[1] << 16));
+// 16 bytes from a 2-aligned address: five aligned words, shifted into place (may read up to 4 bytes past the end:
+// `upload` pads)
+__device__ __forceinline__ uint4 ld16b(const u8* p) {
+    const unsigned* w = (const unsigned*)((size_t)p & ~(size_t)3);
+    const unsigned sh = ((unsigned)(size_t)p & 2u) << 3;
+    const unsigned w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3], w4 = w[4];
+    return make_uint4(__funnelshift_r(w0, w1, sh), __funnelshift_r(w1, w2, sh), __funnelshift_r(w2, w3, sh), __funnelshift_r(w3, w4, sh));
 }
-__device__ __forceinline__ int ld32(const signed char* p) { return *(const int*)p; }
+// 8 bytes from a 2-aligned address
+__device__ __forceinline__ uint2 ld8b(const u8* p) {
+    const unsigned* w = (const unsigned*)((size_t)p & ~(size_t)3);
+    const unsigned sh = ((unsigned)(size_t)p & 2u) << 3;
+    const unsigned w0 = w[0], w1 = w[1], w2 = w[2];
+    return make_uint2(__funnelshift_r(w0, w1, sh), __funnelshift_r(w1, w2, sh));
+}
+__device__ __forceinline__ float hf16(unsigned u) { return __half2float(__ushort_as_half((unsigned short)u)); }
+__device__ __forceinline__ float ldh(const u8* p) { return hf16(*(const unsigned short*)p); }
+__device__ __forceinline__ int4 ldq(const signed char* p) { return *(const int4*)p; }  // 16 activations
 
+__device__ __forceinline__ int dot16(uint4 w, int4 a) {
+    return __dp4a((int)w.x, a.x, __dp4a((int)w.y, a.y, __dp4a((int)w.z, a.z, __dp4a((int)w.w, a.w, 0))));
+}
 __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffff, v, o);
     return v;
 }
 
-__device__ __forceinline__ float act(float x, int gelu) {
-    return gelu ? 0.5f * x * (1.f + tanhf(0.7978846f * x * (1.f + 0.044715f * x * x))) : x / (1.f + __expf(-x));
+// The dot products: K weight rows r[0..K) with one activation row, this lane's part into s[0..K) (K = 2: gate and up
+// of one FFN, the activation is loaded once). Every lane takes 16 bytes of weights per step: with 4 bytes per load the
+// kernels were limited by the number of load instructions, at two thirds of the memory's speed.
+
+// Q8_0: 2 lanes per block (16 values each), 16 blocks per warp step
+template <int K>
+__device__ __forceinline__ void dots_q8_0(const u8* const* r, const signed char* xq, const float* xd, int nblk, int lane, float* s) {
+    const int p = 16 * (lane & 1);
+    for (int i = lane >> 1; i < nblk; i += 16) {
+        const int4 a = ldq(xq + 32 * i + p);
+        const float d = xd[2 * i];
+#pragma unroll
+        for (int k = 0; k < K; ++k) {
+            const u8* b = r[k] + (size_t)i * 34;
+            s[k] += ldh(b) * d * (float)dot16(ld16b(b + 2 + p), a);
+        }
+    }
+}
+
+// Q4_0: one lane per block, 32 blocks per warp step. A nibble moved to the top of its byte with the top bit flipped is
+// 16 * (value - 8) as a signed byte.
+template <int K>
+__device__ __forceinline__ void dots_q4_0(const u8* const* r, const signed char* xq, const float* xd, int nblk, int lane, float* s) {
+    const unsigned H = 0xf0f0f0f0u, T = 0x80808080u;
+    for (int i = lane; i < nblk; i += 32) {
+        const int4 a0 = ldq(xq + 32 * i), a1 = ldq(xq + 32 * i + 16);
+        const float d = xd[2 * i] * 0.0625f;
+#pragma unroll
+        for (int k = 0; k < K; ++k) {
+            const u8* b = r[k] + (size_t)i * 18;
+            const uint4 q = ld16b(b + 2);
+            const uint4 lo = make_uint4(((q.x << 4) & H) ^ T, ((q.y << 4) & H) ^ T, ((q.z << 4) & H) ^ T, ((q.w << 4) & H) ^ T);
+            const uint4 hi = make_uint4((q.x & H) ^ T, (q.y & H) ^ T, (q.z & H) ^ T, (q.w & H) ^ T);
+            s[k] += ldh(b) * d * (float)(dot16(lo, a0) + dot16(hi, a1));
+        }
+    }
+}
+
+// The 6-bit scales and minimums of sub-blocks 2g and 2g+1 from the 16-byte head of a Q4_K / Q5_K superblock
+__device__ __forceinline__ void scales_k4(uint4 h, int g, int& sc0, int& sc1, int& m0, int& m1) {
+    const unsigned M = 0x3f3f3f3fu, N = 0x0f0f0f0fu, T = 0x30303030u;
+    const bool hi = g >= 2;
+    const unsigned sw = hi ? (h.w & N) | ((h.y >> 2) & T) : h.y & M;
+    const unsigned mw = hi ? ((h.w >> 4) & N) | ((h.z >> 2) & T) : h.z & M;
+    const int sh = 16 * (g & 1);
+    sc0 = (sw >> sh) & 0xff;
+    sc1 = (sw >> (sh + 8)) & 0xff;
+    m0 = (mw >> sh) & 0xff;
+    m1 = (mw >> (sh + 8)) & 0xff;
+}
+
+// Q4_K: 8 lanes per superblock (16 of the 128 quant bytes each: two nibble halves), 4 superblocks per warp step
+template <int K>
+__device__ __forceinline__ void dots_q4_k(const u8* const* r, const signed char* xq, const float* xd, int nblk, int lane, float* s) {
+    const unsigned N = 0x0f0f0f0fu;
+    const int g = (lane & 7) >> 1, p = 16 * (lane & 1);
+    for (int i = lane >> 3; i < nblk; i += 4) {
+        const int e = 256 * i + 64 * g + p;
+        const int4 a0 = ldq(xq + e), a1 = ldq(xq + e + 32);
+        const float4 d = ((const float4*)xd)[4 * i + g];  // scale, scaled sum of the two 32-value groups
+#pragma unroll
+        for (int k = 0; k < K; ++k) {
+            const u8* b = r[k] + (size_t)i * 144;
+            const uint4 h = *(const uint4*)b, q = *(const uint4*)(b + 16 + 32 * g + p);
+            int sc0, sc1, m0, m1;
+            scales_k4(h, g, sc0, sc1, m0, m1);
+            const uint4 lo = make_uint4(q.x & N, q.y & N, q.z & N, q.w & N);
+            const uint4 hi = make_uint4((q.x >> 4) & N, (q.y >> 4) & N, (q.z >> 4) & N, (q.w >> 4) & N);
+            const float v = (float)sc0 * d.x * (float)dot16(lo, a0) + (float)sc1 * d.z * (float)dot16(hi, a1);
+            const float mn = p ? 0.f : (float)m0 * d.y + (float)m1 * d.w;
+            s[k] += hf16(h.x) * v - hf16(h.x >> 16) * mn;
+        }
+    }
+}
+
+// Q5_K: as Q4_K plus the fifth bit of each value from qh (bit 2g of byte j for the low nibbles of group g, bit 2g+1
+// for the high ones)
+template <int K>
+__device__ __forceinline__ void dots_q5_k(const u8* const* r, const signed char* xq, const float* xd, int nblk, int lane, float* s) {
+    const unsigned N = 0x0f0f0f0fu, B = 0x10101010u;
+    const int g = (lane & 7) >> 1, p = 16 * (lane & 1), h0 = 2 * g, h1 = 2 * g + 1;
+    for (int i = lane >> 3; i < nblk; i += 4) {
+        const int e = 256 * i + 64 * g + p;
+        const int4 a0 = ldq(xq + e), a1 = ldq(xq + e + 32);
+        const float4 d = ((const float4*)xd)[4 * i + g];
+#pragma unroll
+        for (int k = 0; k < K; ++k) {
+            const u8* b = r[k] + (size_t)i * 176;
+            const uint4 h = *(const uint4*)b, t = *(const uint4*)(b + 16 + p), q = *(const uint4*)(b + 48 + 32 * g + p);
+            int sc0, sc1, m0, m1;
+            scales_k4(h, g, sc0, sc1, m0, m1);
+            const uint4 lo = make_uint4((q.x & N) | (((t.x >> h0) << 4) & B), (q.y & N) | (((t.y >> h0) << 4) & B),
+                                        (q.z & N) | (((t.z >> h0) << 4) & B), (q.w & N) | (((t.w >> h0) << 4) & B));
+            const uint4 hi = make_uint4(((q.x >> 4) & N) | (((t.x >> h1) << 4) & B), ((q.y >> 4) & N) | (((t.y >> h1) << 4) & B),
+                                        ((q.z >> 4) & N) | (((t.z >> h1) << 4) & B), ((q.w >> 4) & N) | (((t.w >> h1) << 4) & B));
+            const float v = (float)sc0 * d.x * (float)dot16(lo, a0) + (float)sc1 * d.z * (float)dot16(hi, a1);
+            const float mn = p ? 0.f : (float)m0 * d.y + (float)m1 * d.w;
+            s[k] += hf16(h.x) * v - hf16(h.x >> 16) * mn;
+        }
+    }
+}
+
+// 16 values of a Q6_K group: the nibbles (shifted by LS: left, or right when negative) and their two high bits, each
+// value moved to the top six bits of its byte with the top bit flipped: 4 * (value - 32) as a signed byte
+template <int LS, int HS>
+__device__ __forceinline__ unsigned q6w1(unsigned ql, unsigned qh) {
+    return ((LS >= 0 ? ql << (LS & 31) : ql >> ((-LS) & 31)) & 0x3c3c3c3cu) | (((qh << HS) & 0xc0c0c0c0u) ^ 0x80808080u);
+}
+template <int LS, int HS>
+__device__ __forceinline__ uint4 q6w(uint4 ql, uint4 qh) {
+    return make_uint4(q6w1<LS, HS>(ql.x, qh.x), q6w1<LS, HS>(ql.y, qh.y), q6w1<LS, HS>(ql.z, qh.z), q6w1<LS, HS>(ql.w, qh.w));
+}
+
+// Q6_K: 4 lanes per superblock (half n, 16 positions of each of its four 32-value groups), 8 superblocks per warp
+// step.
+template <int K>
+__device__ __forceinline__ void dots_q6_k(const u8* const* r, const signed char* xq, const float* xd, int nblk, int lane, float* s) {
+    const int n = (lane >> 1) & 1, hf = lane & 1, l = 16 * hf;
+    for (int i = lane >> 2; i < nblk; i += 8) {
+        const signed char* x = xq + 256 * i + 128 * n + l;
+        const int4 a0 = ldq(x), a1 = ldq(x + 32), a2 = ldq(x + 64), a3 = ldq(x + 96);
+        const float4 d0 = ((const float4*)xd)[4 * i + 2 * n], d1 = ((const float4*)xd)[4 * i + 2 * n + 1];
+#pragma unroll
+        for (int k = 0; k < K; ++k) {
+            const u8* b = r[k] + (size_t)i * 210;
+            const uint4 q0 = ld16b(b + 64 * n + l), q1 = ld16b(b + 64 * n + 32 + l), h = ld16b(b + 128 + 32 * n + l);
+            const uint2 sc = ld8b(b + 192 + 8 * n);
+            const uint4 w0 = q6w<2, 6>(q0, h), w1 = q6w<2, 4>(q1, h), w2 = q6w<-2, 2>(q0, h), w3 = q6w<-2, 0>(q1, h);
+            const int up = 24 - 8 * hf, dn = 8 - 8 * hf;
+            const float s0 = (float)((int)(sc.x << up) >> 24), s1 = (float)((int)(sc.x << dn) >> 24);
+            const float s2 = (float)((int)(sc.y << up) >> 24), s3 = (float)((int)(sc.y << dn) >> 24);
+            s[k] += 0.25f * ldh(b + 208) *
+                    (s0 * d0.x * (float)dot16(w0, a0) + s1 * d0.z * (float)dot16(w1, a1) + s2 * d1.x * (float)dot16(w2, a2) +
+                     s3 * d1.z * (float)dot16(w3, a3));
+        }
+    }
 }
 
 // mvq_<type>: y = W x (one warp per row); mvq_glu_<type>: y = act(Wg x) * (Wu x), gate and up of one FFN in one pass
 // (the 8-bit activation is read once for both and the GLU needs no launch of its own).
 #define MVQ(name, TS, QK)                                                                                                  \
+    __device__ __forceinline__ float dot_##name(const u8* r, const signed char* xq, const float* xd, int nblk, int lane) {  \
+        const u8* rr[1] = {r};                                                                                              \
+        float s[1] = {0.f};                                                                                                 \
+        dots_##name<1>(rr, xq, xd, nblk, lane, s);                                                                          \
+        return warp_sum(s[0]);                                                                                              \
+    }                                                                                                                       \
+    __device__ __forceinline__ float glu_##name(const u8* rg, const u8* ru, const signed char* xq, const float* xd, int nblk, \
+                                                int lane, int gelu) {                                                       \
+        const u8* rr[2] = {rg, ru};                                                                                         \
+        float s[2] = {0.f, 0.f};                                                                                            \
+        dots_##name<2>(rr, xq, xd, nblk, lane, s);                                                                          \
+        const float g = warp_sum(s[0]), u = warp_sum(s[1]);                                                                 \
+        return act(g, gelu) * u;                                                                                            \
+    }                                                                                                                       \
     extern "C" __global__ void mvq_##name(const u8* w, const signed char* xq, const float* xd, float* y, int rows, int cols) { \
         const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;                     \
         if (row >= rows) return;                                                                                            \
@@ -436,113 +661,14 @@ __device__ __forceinline__ float act(float x, int gelu) {
         const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;                     \
         if (row >= rows) return;                                                                                            \
         const int nblk = cols / QK;                                                                                         \
-        const float g = dot_##name(wg + (size_t)row * nblk * TS, xq, xd, nblk, lane);                                       \
-        const float u = dot_##name(wu + (size_t)row * nblk * TS, xq, xd, nblk, lane);                                       \
-        if (lane == 0) y[row] = act(g, gelu) * u;                                                                           \
+        const size_t o = (size_t)row * nblk * TS;                                                                           \
+        const float v = glu_##name(wg + o, wu + o, xq, xd, nblk, lane, gelu);                                               \
+        if (lane == 0) y[row] = v;                                                                                          \
     }
-
-// Q8_0: 8 lanes per block (4 values each), 4 blocks per warp step
-__device__ __forceinline__ float dot_q8_0(const u8* r, const signed char* xq, const float* xd, int nblk, int lane) {
-    float s = 0.f;
-    const int sub = lane & 7;
-    for (int i = lane >> 3; i < nblk; i += 4) {
-        const u8* b = r + (size_t)i * 34;
-        int q = ld16x2(b + 2 + 4 * sub);
-        int a = ld32(xq + i * 32 + 4 * sub);
-        s += h2f(b, 0) * xd[i] * (float)__dp4a(q, a, 0);
-    }
-    return warp_sum(s);
-}
 MVQ(q8_0, 34, 32)
-
-// Q4_0: 4 lanes per block (4 bytes = 8 nibbles each), 8 blocks per warp step
-__device__ __forceinline__ float dot_q4_0(const u8* r, const signed char* xq, const float* xd, int nblk, int lane) {
-    float s = 0.f;
-    const int sub = lane & 3;
-    for (int i = lane >> 2; i < nblk; i += 8) {
-        const u8* b = r + (size_t)i * 18;
-        int q = ld16x2(b + 2 + 4 * sub);
-        int lo = q & 0x0f0f0f0f, hi = (q >> 4) & 0x0f0f0f0f;
-        int a0 = ld32(xq + i * 32 + 4 * sub), a1 = ld32(xq + i * 32 + 16 + 4 * sub);
-        int dot = __dp4a(lo, a0, __dp4a(hi, a1, 0));
-        int sa = __dp4a(0x01010101, a0, __dp4a(0x01010101, a1, 0));
-        s += h2f(b, 0) * xd[i] * (float)(dot - 8 * sa);
-    }
-    return warp_sum(s);
-}
 MVQ(q4_0, 18, 32)
-
-// Q4_K: one superblock per warp step, each lane one 4-byte word of the 128 quant bytes
-__device__ __forceinline__ float dot_q4_k(const u8* r, const signed char* xq, const float* xd, int nblk, int lane) {
-    float s = 0.f;
-    const int g = lane >> 3, p = 4 * (lane & 7);  // 64-value group, position inside 32
-    for (int i = 0; i < nblk; ++i) {
-        const u8* b = r + (size_t)i * 144;
-        int q = *(const int*)(b + 16 + 32 * g + p);
-        int lo = q & 0x0f0f0f0f, hi = (q >> 4) & 0x0f0f0f0f;
-        int sc0, m0, sc1, m1;
-        scale_min_k4(2 * g, b + 4, sc0, m0);
-        scale_min_k4(2 * g + 1, b + 4, sc1, m1);
-        const int e0 = 256 * i + 64 * g + p, e1 = e0 + 32;
-        int a0 = ld32(xq + e0), a1 = ld32(xq + e1);
-        float d0 = xd[e0 >> 5], d1 = xd[e1 >> 5];
-        float d = h2f(b, 0), dmin = h2f(b, 2);
-        s += d * (sc0 * d0 * (float)__dp4a(lo, a0, 0) + sc1 * d1 * (float)__dp4a(hi, a1, 0))
-           - dmin * (m0 * d0 * (float)__dp4a(0x01010101, a0, 0) + m1 * d1 * (float)__dp4a(0x01010101, a1, 0));
-    }
-    return warp_sum(s);
-}
 MVQ(q4_k, 144, 256)
-
-// Q5_K: as Q4_K plus the fifth bit of each value from qh (bit 2g of byte j for the low nibbles of group g, bit 2g+1
-// for the high ones)
-__device__ __forceinline__ float dot_q5_k(const u8* r, const signed char* xq, const float* xd, int nblk, int lane) {
-    float s = 0.f;
-    const int g = lane >> 3, p = 4 * (lane & 7);  // 64-value group, position inside 32
-    for (int i = 0; i < nblk; ++i) {
-        const u8* b = r + (size_t)i * 176;
-        int q = *(const int*)(b + 48 + 32 * g + p);
-        int h = *(const int*)(b + 16 + p);
-        int lo = (q & 0x0f0f0f0f) | (((h >> (2 * g)) & 0x01010101) << 4);
-        int hi = ((q >> 4) & 0x0f0f0f0f) | (((h >> (2 * g + 1)) & 0x01010101) << 4);
-        int sc0, m0, sc1, m1;
-        scale_min_k4(2 * g, b + 4, sc0, m0);
-        scale_min_k4(2 * g + 1, b + 4, sc1, m1);
-        const int e0 = 256 * i + 64 * g + p, e1 = e0 + 32;
-        int a0 = ld32(xq + e0), a1 = ld32(xq + e1);
-        float d0 = xd[e0 >> 5], d1 = xd[e1 >> 5];
-        float d = h2f(b, 0), dmin = h2f(b, 2);
-        s += d * (sc0 * d0 * (float)__dp4a(lo, a0, 0) + sc1 * d1 * (float)__dp4a(hi, a1, 0))
-           - dmin * (m0 * d0 * (float)__dp4a(0x01010101, a0, 0) + m1 * d1 * (float)__dp4a(0x01010101, a1, 0));
-    }
-    return warp_sum(s);
-}
 MVQ(q5_k, 176, 256)
-
-// Q6_K: one superblock per warp step; lanes 0-15 the first 128 values, 16-31 the second
-__device__ __forceinline__ float dot_q6_k(const u8* r, const signed char* xq, const float* xd, int nblk, int lane) {
-    float s = 0.f;
-    const int n = lane >> 4, k = lane & 15;
-    const int second = k >= 8;              // ql bytes 32..63 of this half
-    const int l = 4 * (k & 7);              // position inside 32
-    for (int i = 0; i < nblk; ++i) {
-        const u8* b = r + (size_t)i * 210;
-        int ql = ld16x2(b + 64 * n + (second ? 32 : 0) + l);
-        int qh = ld16x2(b + 128 + 32 * n + l);
-        int lo = ql & 0x0f0f0f0f, hi = (ql >> 4) & 0x0f0f0f0f;
-        int hlo = (qh >> (second ? 2 : 0)) & 0x03030303, hhi = (qh >> (second ? 6 : 4)) & 0x03030303;
-        int u0 = lo | (hlo << 4), u1 = hi | (hhi << 4);           // values + 32
-        const int base = 256 * i + 128 * n + (second ? 32 : 0) + l;
-        const int e0 = base, e1 = base + 64;                        // q1/q2 and q3/q4 positions
-        int a0 = ld32(xq + e0), a1 = ld32(xq + e1);
-        const signed char* sc = (const signed char*)(b + 192 + 8 * n);
-        int s0 = sc[(l >> 4) + (second ? 2 : 0)], s1 = sc[(l >> 4) + (second ? 6 : 4)];
-        int t0 = __dp4a(u0, a0, 0) - 32 * __dp4a(0x01010101, a0, 0);
-        int t1 = __dp4a(u1, a1, 0) - 32 * __dp4a(0x01010101, a1, 0);
-        s += h2f(b, 208) * (s0 * xd[e0 >> 5] * (float)t0 + s1 * xd[e1 >> 5] * (float)t1);
-    }
-    return warp_sum(s);
-}
 MVQ(q6_k, 210, 256)
 
 // attention, faster layout: 4 warps per (head, token); each warp scores keys t = warp, warp+4, ... with its 32 lanes
@@ -813,7 +939,9 @@ ATTN_DEC_W(256, 4, attn_dec_w_h_256, __half)
 
 // Merge key splits: one warp per (row, 32 dims), so the merge spreads over the GPU. Each split's row in `part` holds
 // the unnormalised output, then max and sum (at stride - 2); at most 64 splits.
-extern "C" __global__ void flash_combine_w(const float* part, float* out, int rows, int hd, int n_split, int stride) {
+// With xq (generation, hd a multiple of 32) it also leaves the 8-bit copy of `out` for the output product.
+extern "C" __global__ void flash_combine_w(const float* part, float* out, int rows, int hd, int n_split, int stride,
+                                           signed char* xq, float* xd) {
     const int chunks = (hd + 31) >> 5;
     const int gw = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (gw >= rows * chunks) return;  // whole warps
@@ -835,7 +963,9 @@ extern "C" __global__ void flash_combine_w(const float* part, float* out, int ro
         const float w = __shfl_sync(0xffffffff, s < 32 ? w0 : w1, s & 31);
         if (ok) a += p[(size_t)s * stride + d] * w;
     }
-    if (ok) out[(size_t)row * hd + d] = a * inv;
+    a *= inv;
+    if (ok) out[(size_t)row * hd + d] = a;
+    if (xq) quantize_group(a, true, lane, xq + (size_t)gw * 32 + lane, xd + 2 * (size_t)gw);
 }
 
 // ---- flash attention ----
@@ -1100,13 +1230,13 @@ QKV_POST(qkv_post, float)
 QKV_POST(qkv_post_h, __half)
 
 // The same, one warp per (head slot, token), 4 per block: the row stays in registers (8 values per lane, hd <= 256),
-// the norm is a warp sum and rope reads its partner values from the warp's own strip of shared memory. The block
+// the norm is a warp sum (v_norm: V is normalised per head too, without a weight) and rope reads its partner values from the warp's own strip of shared memory. The block
 // version above spends most of its time in block-wide syncs on prompts (24 x 512 blocks for Qwen3-0.6B).
 template <class KV>
 __device__ __forceinline__ void qkv_post_warp(float* q, const float* k, const float* v, KV* kc, KV* vc, const float* bq,
                                               const float* bk, const float* bv, const float* qn, const float* kn, int n_head,
                                               int n_kv, int hd, int n_dims, int pos0, const int* pp, float pscale, float base,
-                                              const float* ff, int neox, float mscale, float eps, int nb, float* strip) {
+                                              const float* ff, int neox, float mscale, float eps, int nb, int v_norm, float* strip) {
     const int lane = threadIdx.x & 31, item = blockIdx.x * 4 + (threadIdx.x >> 5), slots = n_head + n_kv;
     if (item >= slots * nb) return;
     const int b = item / slots, slot = item - b * slots;
@@ -1170,12 +1300,23 @@ __device__ __forceinline__ void qkv_post_warp(float* q, const float* k, const fl
     } else {
         const size_t row = (size_t)pos * n_kv * hd + (size_t)h * hd;
         const float* vs = v + ((size_t)b * n_kv + h) * hd;
+        float y[8], vv = 0.f, sc = 1.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int d = lane + 32 * j;
+            y[j] = d < hd ? vs[d] + (bv ? bv[h * hd + d] : 0.f) : 0.f;
+            vv += y[j] * y[j];
+        }
+        if (v_norm) {
+            for (int o = 16; o > 0; o >>= 1) vv += __shfl_xor_sync(0xffffffff, vv, o);
+            sc = rsqrtf(vv / hd + eps);
+        }
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int d = lane + 32 * j;
             if (d < hd) {
                 KVT<KV>::st(kc + row + d, x[j]);
-                KVT<KV>::st(vc + row + d, vs[d] + (bv ? bv[h * hd + d] : 0.f));
+                KVT<KV>::st(vc + row + d, y[j] * sc);
             }
         }
     }
@@ -1185,10 +1326,10 @@ __device__ __forceinline__ void qkv_post_warp(float* q, const float* k, const fl
     extern "C" __global__ void __launch_bounds__(128) NAME(float* q, const float* k, const float* v, KV* kc, KV* vc,     \
                                     const float* bq, const float* bk, const float* bv, const float* qn, const float* kn, \
                                     int n_head, int n_kv, int hd, int n_dims, int pos0, const int* pp, float pscale,     \
-                                    float base, const float* ff, int neox, float mscale, float eps, int nb) {            \
+                                    float base, const float* ff, int neox, float mscale, float eps, int nb, int v_norm) { \
         __shared__ float strips[4][256];                                                                                 \
         qkv_post_warp<KV>(q, k, v, kc, vc, bq, bk, bv, qn, kn, n_head, n_kv, hd, n_dims, pos0, pp, pscale, base, ff,     \
-                          neox, mscale, eps, nb, strips[threadIdx.x >> 5]);                                              \
+                          neox, mscale, eps, nb, v_norm, strips[threadIdx.x >> 5]);                                              \
     }
 QKV_POST_W(qkv_post_w, float)
 QKV_POST_W(qkv_post_w_h, __half)
@@ -1292,7 +1433,7 @@ KERNEL_ID(iq4_xs, IQ4_XS)
         if (row >= rows) return;                                                                                          \
         const int nblk = cols / QK;                                                                                       \
         const size_t xo = (size_t)(s / x_div) * cols;                                                                     \
-        const float v = dot_##name(w + (size_t)ids[s] * eb + (size_t)row * nblk * TS, xq + xo, xd + xo / 32, nblk, lane); \
+        const float v = dot_##name(w + (size_t)ids[s] * eb + (size_t)row * nblk * TS, xq + xo, xd + xo / 16, nblk, lane); \
         if (lane == 0) y[(size_t)s * rows + row] = v;                                                                     \
     }                                                                                                                     \
     extern "C" __global__ void mvq_id_glu_##name(const u8* wg, const u8* wu, long long eb, const int* ids,                \
@@ -1302,9 +1443,8 @@ KERNEL_ID(iq4_xs, IQ4_XS)
         if (row >= rows) return;                                                                                          \
         const int nblk = cols / QK;                                                                                       \
         const size_t xo = (size_t)(s / x_div) * cols, wo = (size_t)ids[s] * eb + (size_t)row * nblk * TS;               \
-        const float g = dot_##name(wg + wo, xq + xo, xd + xo / 32, nblk, lane);                                           \
-        const float u = dot_##name(wu + wo, xq + xo, xd + xo / 32, nblk, lane);                                           \
-        if (lane == 0) y[(size_t)s * rows + row] = act(g, gelu) * u;                                                      \
+        const float v = glu_##name(wg + wo, wu + wo, xq + xo, xd + xo / 16, nblk, lane, gelu);                            \
+        if (lane == 0) y[(size_t)s * rows + row] = v;                                                                     \
     }
 MVQ_ID(q8_0, 34, 32)
 MVQ_ID(q4_0, 18, 32)
@@ -1570,14 +1710,77 @@ extern "C" __global__ void rms_norm_q8(float* x, const float* y, const float* w,
         const int i = base + threadIdx.x;
         const bool ok = i < n;
         const float v = ok ? x[i] * scale * w[i] : 0.f;
-        float a = fabsf(v);
-        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));
-        const float d = a / 127.f;
-        if (ok) {
-            out[i] = v;
-            xq[i] = (signed char)(d == 0.f ? 0 : __float2int_rn(v / d));
-            if (lane == 0) xd[i >> 5] = d;
+        if (ok) out[i] = v;
+        quantize_group(v, ok, lane, xq + i, xd + 2 * (i >> 5));
+    }
+}
+
+// The sum of s over the block (one warp sum per warp, one block sync)
+__device__ __forceinline__ float block_sum(float s, float* red) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
+    if (lane == 0) red[warp] = s;
+    __syncthreads();
+    float t = lane < nw ? red[lane] : 0.f;
+    for (int o = 16; o > 0; o >>= 1) t += __shfl_xor_sync(0xffffffff, t, o);
+    return t;
+}
+
+// From one branch's output to the next branch's input, one block per row of n values (n a multiple of 32, at most 8
+// per thread): x = (x + y / rms(y) * wy) * mul, then out = x / rms(x) * w, and the 8-bit copy of out (one row only).
+// y, wy, w and xq are optional (0). Gemma's layers norm the output of a branch, add it, (scale it) and norm the sum:
+// up to four launches.
+extern "C" __global__ void __launch_bounds__(1024) norm_chain(float* x, const float* y, const float* wy, float mul, const float* w,
+                                                              float* out, signed char* xq, float* xd, int n, float eps) {
+    __shared__ float r0[32], r1[32];
+    const int t = threadIdx.x, bd = blockDim.x, lane = t & 31;
+    const size_t o = (size_t)blockIdx.x * n;
+    float* xr = x + o;
+    float v[8];
+    if (y) {
+        const float* yr = y + o;
+        float s = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int i = t + j * bd;
+            v[j] = i < n ? yr[i] : 0.f;
+            s += v[j] * v[j];
         }
+        if (wy) {
+            const float k = rsqrtf(block_sum(s, r0) / n + eps);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int i = t + j * bd;
+                if (i < n) v[j] *= k * wy[i];
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int i = t + j * bd;
+            if (i < n) xr[i] = v[j] = (xr[i] + v[j]) * mul;
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int i = t + j * bd;
+            v[j] = i < n ? xr[i] * mul : 0.f;
+            if (i < n && mul != 1.f) xr[i] = v[j];
+        }
+    }
+    if (!w) return;
+    float s = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) s += v[j] * v[j];
+    const float k = rsqrtf(block_sum(s, r1) / n + eps);
+    float* yo = out + o;
+    // whole warps step together: each group of 32 values is one warp (its 8-bit scale is the warp's maximum)
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int i = t + j * bd;
+        const bool ok = i < n;
+        const float a = ok ? v[j] * k * w[i] : 0.f;
+        if (ok) yo[i] = a;
+        if (xq && (j * bd + (t & ~31)) < n) quantize_group(a, ok, lane, xq + i, xd + 2 * (i >> 5));
     }
 }
 
@@ -1622,20 +1825,16 @@ extern "C" __global__ void mvq3(const u8* w0, const u8* w1, const u8* w2, int t0
         const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nblk = cols / QK;                                    \
         for (int k = 0; k < 4; ++k) {                                                                                     \
             const int i = warp * 4 + k, row = blockIdx.x * 32 + i;                                                       \
-            const float g = dot_##name(wg + (size_t)row * nblk * TS, xq, xd, nblk, lane);                                \
-            const float u = dot_##name(wu + (size_t)row * nblk * TS, xq, xd, nblk, lane);                                \
-            if (lane == 0) vals[i] = act(g, gelu) * u;                                                                    \
+            const size_t o = (size_t)row * nblk * TS;                                                                     \
+            const float v = glu_##name(wg + o, wu + o, xq, xd, nblk, lane, gelu);                                         \
+            if (lane == 0) vals[i] = v;                                                                                   \
         }                                                                                                                 \
         __syncthreads();                                                                                                  \
         if (warp == 0) {                                                                                                  \
             const float v = vals[lane];                                                                                   \
-            float a = fabsf(v);                                                                                           \
-            for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o));                             \
-            const float d = a / 127.f;                                                                                    \
             const int row = blockIdx.x * 32 + lane;                                                                       \
             y[row] = v;                                                                                                   \
-            yq[row] = (signed char)(d == 0.f ? 0 : __float2int_rn(v / d));                                                \
-            if (lane == 0) yd[blockIdx.x] = d;                                                                            \
+            quantize_group(v, true, lane, yq + row, yd + 2 * blockIdx.x);                                                 \
         }                                                                                                                 \
     }
 MVQ_GLU_Q8(q8_0, 34, 32)

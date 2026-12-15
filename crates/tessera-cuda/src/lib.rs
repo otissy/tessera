@@ -5,7 +5,7 @@
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
-use tessera_cpu::gpu::{Backend, DevF, DevMat, GdnPass, Graph, MoePass, QkvPost};
+use tessera_cpu::gpu::{norm_chain_steps, Backend, DevF, DevMat, GdnPass, Graph, MoePass, NormChain, QkvPost};
 use tessera_gguf::GgmlType;
 
 type CuResult = i32;
@@ -434,7 +434,8 @@ impl Cuda {
                 "mvq_glu_q8_q8_0", "mvq_glu_q8_q4_0", "mvq_glu_q8_q4_k", "mvq_glu_q8_q5_k", "mvq_glu_q8_q6_k", "gdn_conv", "gdn_rec_64", "gdn_rec_128",
                 "gdn_rec_256", "gdn_norm", "split_gate", "mul_sigmoid", "gdn_conv_par", "gdn_hist", "gdn_qknorm", "gdn_rec2_64",
                 "gdn_rec2_128", "gdn_rec2_256", "attention2_x512", "scale", "glu_rows", "attn_dec_w_128",
-                "attn_dec_w_256", "attn_dec_w_512", "attn_dec_w_h_128", "attn_dec_w_h_256", "flash_combine_w",
+                "attn_dec_w_256", "attn_dec_w_512", "attn_dec_w_h_128", "attn_dec_w_h_256", "flash_combine_w", "norm_chain", "mv_glu_row_f32",
+                "mv_glu_row_f16",
             ] {
                 let mut f = std::ptr::null_mut();
                 let kn = std::ffi::CString::new(k).unwrap();
@@ -516,7 +517,8 @@ impl Cuda {
             const Q8_CAP: usize = 1 << 17;
             let (mut q8x, mut q8d) = (0, 0);
             check(&api, (api.cuMemAlloc_v2)(&mut q8x, Q8_CAP), "cuMemAlloc")?;
-            check(&api, (api.cuMemAlloc_v2)(&mut q8d, Q8_CAP / 32 * 4), "cuMemAlloc")?;
+            // (two floats per 32 values: the scale and the scaled sum)
+            check(&api, (api.cuMemAlloc_v2)(&mut q8d, Q8_CAP / 32 * 8), "cuMemAlloc")?;
             Ok(Cuda {
                 api,
                 ctx,
@@ -761,7 +763,7 @@ impl Cuda {
                         }
                     }
                     let cap = cols.next_power_of_two().max(4096);
-                    *sc = (self.alloc(cap)?, self.alloc(cap / 32 * 4)?, cap);
+                    *sc = (self.alloc(cap)?, self.alloc(cap / 32 * 8)?, cap);
                     self.moved.fetch_add(1, Ordering::Relaxed);
                 }
                 let (mut xq, mut xd) = (sc.0, sc.1);
@@ -949,8 +951,14 @@ impl Graph for Cuda {
                     self.launch(f, ((n_kv * n_split) as u32, nb as u32), (32 * group) as u32, a)?;
                     if n_split > 1 {
                         let rows = nb * n_head;
-                        let a = Args::new().p(scratch).p(out).i(rows as i32).i(hd as i32).i(n_split as i32).i(stride as i32);
+                        // one token: the merge leaves the 8-bit copy of its output for the output product
+                        let sc = *self.q8.lock().unwrap_or_else(|e| e.into_inner());
+                        let (xq, xd) = if nb == 1 && self.quantize.is_some() && rows * hd <= sc.2 { (sc.0, sc.1) } else { (0, 0) };
+                        let a = Args::new().p(scratch).p(out).i(rows as i32).i(hd as i32).i(n_split as i32).i(stride as i32).p(xq).p(xd);
                         self.launch(comb, ((rows * hd.div_ceil(32)).div_ceil(4) as u32, 1), 128, a)?;
+                        if xq != 0 {
+                            *self.q8_src.lock().unwrap_or_else(|e| e.into_inner()) = Some((out, rows * hd));
+                        }
                     }
                     return Ok(());
                 }
@@ -1124,6 +1132,50 @@ impl Graph for Cuda {
         }
     }
 
+    fn norm_chain(&self, p: &NormChain) -> Result<(), String> {
+        // at most 8 values per thread
+        let block = p.n.div_ceil(8).div_ceil(32).max(8) * 32;
+        let f = match self.op("norm_chain") {
+            Ok(f) if p.n % 32 == 0 && block <= 1024 && std::env::var_os("TESSERA_CUDA_NO_FUSE").is_none() => f,
+            _ => return norm_chain_steps(self, p),
+        };
+        let (w, out) = p.norm.unwrap_or((0, 0));
+        // one row: also the 8-bit copy of the output for the products that follow
+        let sc = *self.q8.lock().unwrap_or_else(|e| e.into_inner());
+        let (xq, xd) = if p.rows == 1 && w != 0 && self.quantize.is_some() && p.n <= sc.2 { (sc.0, sc.1) } else { (0, 0) };
+        let a = Args::new()
+            .p(p.x)
+            .p(p.y.unwrap_or(0))
+            .p(p.y_norm.unwrap_or(0))
+            .f(p.scale)
+            .p(w)
+            .p(out)
+            .p(xq)
+            .p(xd)
+            .i(p.n as i32)
+            .f(p.eps);
+        self.launch(f, (p.rows as u32, 1), block as u32, a)?;
+        if xq != 0 {
+            *self.q8_src.lock().unwrap_or_else(|e| e.into_inner()) = Some((out, p.n));
+        }
+        Ok(())
+    }
+
+    fn matmul_glu_row(&self, w: (DevMat, GgmlType), rows: usize, cols: usize, x: DevF, u: DevF, y: DevF, nb: usize, gelu: bool) -> Result<bool, String> {
+        let name = match w.1 {
+            GgmlType::F32 => "mv_glu_row_f32",
+            GgmlType::F16 => "mv_glu_row_f16",
+            _ => return Ok(false),
+        };
+        let Ok(f) = self.op(name) else { return Ok(false) };
+        if nb != 1 || std::env::var_os("TESSERA_CUDA_NO_FUSE").is_some() {
+            return Ok(false);
+        }
+        let a = Args::new().p(self.base(w.0)).p(x).p(u).p(y).i(rows as i32).i(cols as i32).i(gelu as i32);
+        self.launch(f, ((rows as u32).div_ceil(4), 1), 128, a)?;
+        Ok(true)
+    }
+
     fn matmul3(&self, w: [(DevMat, GgmlType, usize); 3], cols: usize, x: DevF, y: [DevF; 3], nb: usize) -> Result<bool, String> {
         let id = |t: GgmlType| match t {
             GgmlType::Q8_0 => Some((8, 32)),
@@ -1187,7 +1239,7 @@ impl Graph for Cuda {
         // the warp version (4 heads per block) unless TESSERA_CUDA_QKV_BLOCK is set
         let warp = if std::env::var_os("TESSERA_CUDA_QKV_BLOCK").is_none() { self.op(if half { "qkv_post_w_h" } else { "qkv_post_w" }).ok() } else { None };
         let Ok(f) = self.op(if half { "qkv_post_h" } else { "qkv_post" }) else { return Ok(false) };
-        if p.hd > 256 || std::env::var_os("TESSERA_CUDA_NO_FUSE").is_some() {
+        if p.hd > 256 || std::env::var_os("TESSERA_CUDA_NO_FUSE").is_some() || (warp.is_none() && (p.v_norm || p.n_kv == 0)) {
             return Ok(false);
         }
         let a = Args::new()
@@ -1216,7 +1268,7 @@ impl Graph for Cuda {
         match warp {
             Some(fw) => {
                 let items = (p.n_head + p.n_kv) * p.nb;
-                self.launch(fw, (items.div_ceil(4) as u32, 1), 128, a.i(p.nb as i32))?;
+                self.launch(fw, (items.div_ceil(4) as u32, 1), 128, a.i(p.nb as i32).i(p.v_norm as i32))?;
             }
             None => self.launch(f, ((p.n_head + p.n_kv) as u32, p.nb as u32), 128, a)?,
         }
@@ -1245,7 +1297,7 @@ impl Graph for Cuda {
         };
         if let Ok(f8) = self.op(name) {
             if rows % 32 == 0 && rows <= half && cols <= half {
-                let (yq, yd) = (sc.0 + half as u64, sc.1 + (half / 32 * 4) as u64);
+                let (yq, yd) = (sc.0 + half as u64, sc.1 + (half / 32 * 8) as u64);
                 let a = Args::new().p(self.base(gate.0)).p(self.base(up.0)).p(sc.0).p(sc.1).p(y).p(yq).p(yd).i(rows as i32).i(cols as i32).i(gelu as i32);
                 self.launch(f8, ((rows / 32) as u32, 1), 256, a)?;
                 *self.q8_y.lock().unwrap_or_else(|e| e.into_inner()) = Some((y, rows, yq, yd));
@@ -1516,7 +1568,8 @@ impl Backend for Cuda {
 
     fn upload(&self, bytes: &[u8]) -> Result<usize, String> {
         self.current()?;
-        let p = self.alloc(bytes.len())?;
+        // (the wide loads of the block formats may read a few bytes past the last block)
+        let p = self.alloc(bytes.len() + 16)?;
         self.h2d(p, bytes.as_ptr() as *const c_void, bytes.len())?;
         self.sync()?;
         let mut bufs = self.bufs.lock().unwrap_or_else(|e| e.into_inner());
