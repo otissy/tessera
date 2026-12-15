@@ -1604,15 +1604,7 @@ __device__ __forceinline__ void flash_decode_body(float* qs, float* mrg, const f
         const size_t row = (size_t)b * n_head + h;
         if (n_split == 1) {
             const float v = sum > 0.f ? o / sum : 0.f;
-            if (oq) {
-                float a = ok ? fabsf(v) : 0.f;
-                for (int o2 = 16; o2 > 0; o2 >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o2));
-                const float dq = a / 127.f;
-                if (ok) {
-                    oq[row * hd + d] = (signed char)(dq == 0.f ? 0 : __float2int_rn(v / dq));
-                    if ((threadIdx.x & 31) == 0) od[(row * hd + d) >> 5] = dq;
-                }
-            }
+            if (oq) quantize_group(ok ? v : 0.f, ok, threadIdx.x & 31, oq + row * hd + d, od + 2 * ((row * hd + d) >> 5));
             if (ok) out[row * hd + d] = v;
         } else if (ok) {
             float* pr = part + (row * n_split + split) * (HD + 2);
@@ -1648,15 +1640,7 @@ __device__ __forceinline__ void flash_decode_body(float* qs, float* mrg, const f
             sum += p[s2 * (HD + 2) + HD + 1] * f;
         }
         const float v = sum > 0.f ? o / sum : 0.f;
-        if (oq) {
-            float a = ok ? fabsf(v) : 0.f;
-            for (int o2 = 16; o2 > 0; o2 >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, o2));
-            const float dq = a / 127.f;
-            if (ok) {
-                oq[row * hd + d] = (signed char)(dq == 0.f ? 0 : __float2int_rn(v / dq));
-                if ((threadIdx.x & 31) == 0) od[(row * hd + d) >> 5] = dq;
-            }
-        }
+        if (oq) quantize_group(ok ? v : 0.f, ok, threadIdx.x & 31, oq + row * hd + d, od + 2 * ((row * hd + d) >> 5));
         if (ok) out[row * hd + d] = v;
     }
     if (threadIdx.x == 0) cnt[kh] = 0;
