@@ -433,7 +433,8 @@ impl Cuda {
                 "flash_decode2_128", "flash_decode2_256", "flash_decode2_h_64", "flash_decode2_h_128", "flash_decode2_h_256",
                 "mvq_glu_q8_q8_0", "mvq_glu_q8_q4_0", "mvq_glu_q8_q4_k", "mvq_glu_q8_q5_k", "mvq_glu_q8_q6_k", "gdn_conv", "gdn_rec_64", "gdn_rec_128",
                 "gdn_rec_256", "gdn_norm", "split_gate", "mul_sigmoid", "gdn_conv_par", "gdn_hist", "gdn_qknorm", "gdn_rec2_64",
-                "gdn_rec2_128", "gdn_rec2_256", "attention2_x512", "scale", "glu_rows", "attn512_dec",
+                "gdn_rec2_128", "gdn_rec2_256", "attention2_x512", "scale", "glu_rows", "attn_dec_w_128",
+                "attn_dec_w_256", "attn_dec_w_512", "attn_dec_w_h_128", "attn_dec_w_h_256", "flash_combine_w",
             ] {
                 let mut f = std::ptr::null_mut();
                 let kn = std::ffi::CString::new(k).unwrap();
@@ -918,6 +919,43 @@ impl Graph for Cuda {
         // Generation (a few rows per KV head): the decode kernel, its four warps on different keys.
         let half = self.kv_half(hd);
         let h = if half { "_h" } else { "" };
+        let n_kv = n_head / group;
+        // the most keys a row sees (sliding layers: the window)
+        let keys_max = if window > 0 { window.min(n_ctx) } else { n_ctx };
+        // Few KV heads (Gemma: one) in generation, or heads too wide for the flash kernels: a warp per query head, all
+        // on the same keys (the cache is read once per KV head); generation splits the keys over the GPU.
+        let wide = hd > 256;
+        if (1..=8).contains(&group) && ((nb <= 4 && n_kv * nb * 4 <= self.sms) || wide) && std::env::var_os("TESSERA_NO_DEC_W").is_none() {
+            let hdm = [128, 256, 512].into_iter().find(|&m| m == hd);
+            if let Some(hdm) = hdm {
+                if let (Ok(f), Ok(comb)) = (self.op(&format!("attn_dec_w{h}_{hdm}")), self.op("flash_combine_w")) {
+                    let stride = hdm + 2;
+                    let n_split = (2 * self.sms).div_ceil(n_kv * nb).min(keys_max.div_ceil(16)).min(64).min(srow / stride).max(1);
+                    let a = Args::new()
+                        .p(q)
+                        .p(kc)
+                        .p(vc)
+                        .p(out)
+                        .p(scratch)
+                        .i(n_head as i32)
+                        .i(group as i32)
+                        .i(hd as i32)
+                        .i(kv_dim as i32)
+                        .i(pos0 as i32)
+                        .p(self.pos_ptr(pos0))
+                        .i(window as i32)
+                        .f(scale)
+                        .i(n_split as i32);
+                    self.launch(f, ((n_kv * n_split) as u32, nb as u32), (32 * group) as u32, a)?;
+                    if n_split > 1 {
+                        let rows = nb * n_head;
+                        let a = Args::new().p(scratch).p(out).i(rows as i32).i(hd as i32).i(n_split as i32).i(stride as i32);
+                        self.launch(comb, ((rows * hd.div_ceil(32)).div_ceil(4) as u32, 1), 128, a)?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
         let dec2 = |hdm: usize| self.op(&format!("flash_decode2{h}_{hdm}")).is_ok();
         let fa = Self::flash_hd(hd).filter(|_| hd % 4 == 0).map(|hdm| {
             let decode = nb * group <= 8 && hd % 8 == 0;
@@ -962,7 +1000,8 @@ impl Graph for Cuda {
                 // generation: enough splits to fill the GPU at the longest context (each split's four warps take
                 // 128 keys per step)
                 let n_split = if decode {
-                    target.div_ceil(blocks).max(n_ctx.div_ceil(512))
+                    // (no more splits than 128-key steps: each split's merge costs more than its keys)
+                    target.div_ceil(blocks).max(n_ctx.div_ceil(512)).min(keys_max.div_ceil(128))
                 } else if blocks >= target {
                     1
                 } else {
@@ -1013,20 +1052,6 @@ impl Graph for Cuda {
             // wide heads (Gemma 4's full layers): the variant whose query copy holds 512 values
             if hd > 512 {
                 return Err(format!("no attention kernel for head size {hd}"));
-            }
-            // generation: one block per (head, key split), merged by flash_combine
-            const STRIDE: usize = 512 + 2;
-            if let (true, Ok(f), Ok(comb)) = (nb <= 4 && hd % 16 == 0, self.op("attn512_dec"), self.op("flash_combine")) {
-                let blocks = n_head * nb;
-                let n_split = (4 * self.sms).div_ceil(blocks).max(n_ctx.div_ceil(512)).min(64).min(srow / STRIDE).max(1);
-                let a = a.p(self.pos_ptr(pos0)).i(window as i32).f(scale).i(n_split as i32);
-                self.launch(f, ((n_head * n_split) as u32, nb as u32), 128, a)?;
-                if n_split > 1 {
-                    let rows = nb * n_head;
-                    let a = Args::new().p(scratch).p(out).i(rows as i32).i(hd as i32).i(n_split as i32).i(STRIDE as i32);
-                    self.launch(comb, ((rows as u32).div_ceil(4), 1), 128, a)?;
-                }
-                return Ok(());
             }
             let f = self.op("attention2_x512")?;
             return self.launch(f, (n_head as u32, nb as u32), 128, a.p(self.pos_ptr(pos0)).i(window as i32).f(scale).i(n_ctx as i32));

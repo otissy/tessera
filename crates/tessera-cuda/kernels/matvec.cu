@@ -641,78 +641,6 @@ extern "C" __global__ void glu_rows(float* g, const float* u, int n, int rows, i
     g[i] = a * u[(size_t)r * ustride + c];
 }
 
-// Generation with heads of up to 512 values (f32 cache). One block (4 warps) per (query head, key split) and token:
-// blockIdx.x = split * n_head + head, blockIdx.y = token. Each warp walks its keys with an online softmax (lane = 16
-// dims), the four warps are merged in shared memory, and the split's (output, max, sum) goes to part for
-// flash_combine, or straight to out when there is one split.
-extern "C" __global__ void __launch_bounds__(128) attn512_dec(const float* q, const float* kc, const float* vc, float* out,
-                                                              float* part, int n_head, int group, int hd, int kv_dim, int pos0,
-                                                              const int* pp, int window, float scale, int n_split) {
-    constexpr int HD = 512, C = HD / 32;
-    const int h = blockIdx.x % n_head, split = blockIdx.x / n_head, b = blockIdx.y, kh = h / group;
-    const int pos = (pp ? *pp : pos0) + b;
-    const int klo = window > 0 ? max(0, pos + 1 - window) : 0;
-    const int per = (pos + 1 - klo + n_split - 1) / n_split;
-    const int k0 = klo + split * per, k1 = min(pos + 1, k0 + per);
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, d0 = lane * C;
-    const bool mine = d0 < hd;
-    const float* qh = q + ((size_t)b * n_head + h) * hd;
-    float qr[C], acc[C];
-#pragma unroll
-    for (int j = 0; j < C; ++j) {
-        qr[j] = mine ? qh[d0 + j] * scale : 0.f;
-        acc[j] = 0.f;
-    }
-    float m = -1e30f, l = 0.f;
-    for (int t = k0 + warp; t < k1; t += 4) {
-        const float* kr = kc + (size_t)t * kv_dim + (size_t)kh * hd + d0;
-        float s = 0.f;
-        if (mine) {
-#pragma unroll
-            for (int j = 0; j < C; ++j) s += qr[j] * kr[j];
-        }
-        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
-        const float mn = fmaxf(m, s), corr = __expf(m - mn), p = __expf(s - mn);
-        l = l * corr + p;
-        m = mn;
-        if (mine) {
-            const float* vr = vc + (size_t)t * kv_dim + (size_t)kh * hd + d0;
-#pragma unroll
-            for (int j = 0; j < C; ++j) acc[j] = acc[j] * corr + p * vr[j];
-        }
-    }
-    __shared__ float mrg[4][HD + 2];
-#pragma unroll
-    for (int j = 0; j < C; ++j) mrg[warp][d0 + j] = acc[j];
-    if (lane == 0) {
-        mrg[warp][HD] = m;
-        mrg[warp][HD + 1] = l;
-    }
-    __syncthreads();
-    float mx = -1e30f;
-    for (int w = 0; w < 4; ++w) mx = fmaxf(mx, mrg[w][HD]);
-    float f[4], sum = 0.f;
-    for (int w = 0; w < 4; ++w) {
-        f[w] = __expf(mrg[w][HD] - mx);
-        sum += mrg[w][HD + 1] * f[w];
-    }
-    const size_t row = (size_t)b * n_head + h;
-    for (int d = threadIdx.x; d < hd; d += blockDim.x) {
-        float o = 0.f;
-        for (int w = 0; w < 4; ++w) o += mrg[w][d] * f[w];
-        if (n_split == 1) {
-            out[row * hd + d] = sum > 0.f ? o / sum : 0.f;
-        } else {
-            float* pr = part + (row * n_split + split) * (HD + 2);
-            pr[d] = o;
-            if (d == 0) {
-                pr[HD] = mx;
-                pr[HD + 1] = sum;
-            }
-        }
-    }
-}
-
 // ---- the key/value cache: f32 or f16 ----
 template <class KV> struct KVT;
 template <> struct KVT<float> {
@@ -751,6 +679,164 @@ template <> struct KVT<__half> {
         }
     }
 };
+
+// C consecutive values (C a multiple of 4) from a 16-byte aligned address
+template <int C> __device__ __forceinline__ void ldv(const float* p, float* o) {
+#pragma unroll
+    for (int i = 0; i < C / 4; ++i) {
+        const float4 a = ((const float4*)p)[i];
+        o[4 * i] = a.x;
+        o[4 * i + 1] = a.y;
+        o[4 * i + 2] = a.z;
+        o[4 * i + 3] = a.w;
+    }
+}
+// C consecutive f16 values (16-byte aligned when C is a multiple of 8, else 4-byte)
+template <int C> __device__ __forceinline__ void ldv(const __half* p, float* o) {
+    if (C % 8 == 0) {
+#pragma unroll
+        for (int i = 0; i < C / 8; ++i) KVT<__half>::ld8(p + 8 * i, o + 8 * i);
+    } else {
+        KVT<__half>::template ldc<C>(p, o);
+    }
+}
+
+// ---- attention with few KV heads (Gemma: one) ----
+// One block per (KV head, key split) and token, one warp per query head of the group. Every warp walks the same keys,
+// so a K/V row comes from GPU memory once and from L1 for the other warps (the query heads no longer read the cache
+// once each). Lane = C dims; U keys per step, online softmax. With one split the output is written; with more, each
+// split writes (output, max, sum) rows of HD + 2 floats for flash_combine_w. Generation uses many splits; prompts
+// (heads too wide for the flash kernels) one, with a block per token.
+template <int HD, int U, class KV>
+__device__ __forceinline__ void attn_dec_w_body(const float* q, const KV* kc, const KV* vc, float* out, float* part, int n_head,
+                                                int group, int hd, int kv_dim, int pos, int window, float scale, int n_split) {
+    constexpr int C = HD / 32;
+    const int n_kv = n_head / group;
+    const int kh = blockIdx.x % n_kv, split = blockIdx.x / n_kv, b = blockIdx.y;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int h = kh * group + warp;
+    pos += b;
+    const int klo = window > 0 ? max(0, pos + 1 - window) : 0;
+    const int per = (pos + 1 - klo + n_split - 1) / n_split;
+    const int k0 = klo + split * per, k1 = min(pos + 1, k0 + per);
+    const int d0 = lane * C;
+    const bool mine = d0 < hd;
+    const size_t row = (size_t)b * n_head + h;
+    float qr[C], acc[C];
+#pragma unroll
+    for (int j = 0; j < C; ++j) {
+        qr[j] = 0.f;
+        acc[j] = 0.f;
+    }
+    if (mine) {
+#pragma unroll
+        for (int j = 0; j < C; ++j) qr[j] = q[row * hd + d0 + j] * scale;
+    }
+    float m = -1e30f, l = 0.f;
+    const KV* kb = kc + (size_t)kh * hd + d0;
+    const KV* vb = vc + (size_t)kh * hd + d0;
+    for (int t = k0; t < k1; t += U) {
+        float kv[U][C], vv[U][C], s[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            if (mine && t + u < k1) {
+                ldv<C>(kb + (size_t)(t + u) * kv_dim, kv[u]);
+                ldv<C>(vb + (size_t)(t + u) * kv_dim, vv[u]);
+            } else {
+#pragma unroll
+                for (int j = 0; j < C; ++j) kv[u][j] = vv[u][j] = 0.f;
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            float a = 0.f;
+#pragma unroll
+            for (int j = 0; j < C; ++j) a += qr[j] * kv[u][j];
+            s[u] = a;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+            for (int u = 0; u < U; ++u) s[u] += __shfl_xor_sync(0xffffffff, s[u], o);
+        }
+        float mx = -1e30f;
+#pragma unroll
+        for (int u = 0; u < U; ++u)
+            if (t + u < k1) mx = fmaxf(mx, s[u]);
+        const float mn = fmaxf(m, mx), corr = __expf(m - mn);
+        float p[U], ps = 0.f;
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            p[u] = t + u < k1 ? __expf(s[u] - mn) : 0.f;
+            ps += p[u];
+        }
+        l = l * corr + ps;
+        m = mn;
+#pragma unroll
+        for (int j = 0; j < C; ++j) {
+            float a = acc[j] * corr;
+#pragma unroll
+            for (int u = 0; u < U; ++u) a += p[u] * vv[u][j];
+            acc[j] = a;
+        }
+    }
+    if (n_split == 1) {
+        const float inv = l > 0.f ? 1.f / l : 0.f;
+        if (mine) {
+#pragma unroll
+            for (int j = 0; j < C; ++j) out[row * hd + d0 + j] = acc[j] * inv;
+        }
+    } else {
+        float* pr = part + (row * n_split + split) * (HD + 2);
+        if (mine) {
+#pragma unroll
+            for (int j = 0; j < C; ++j) pr[d0 + j] = acc[j];
+        }
+        if (lane == 0) {
+            pr[HD] = m;
+            pr[HD + 1] = l;
+        }
+    }
+}
+
+#define ATTN_DEC_W(HD, U, NAME, KV)                                                                                          \
+    extern "C" __global__ void __launch_bounds__(256)                                                                       \
+        NAME(const float* q, const KV* kc, const KV* vc, float* out, float* part, int n_head, int group, int hd, int kv_dim, \
+             int pos0, const int* pp, int window, float scale, int n_split) {                                               \
+        attn_dec_w_body<HD, U, KV>(q, kc, vc, out, part, n_head, group, hd, kv_dim, pp ? *pp : pos0, window, scale, n_split); \
+    }
+ATTN_DEC_W(128, 4, attn_dec_w_128, float)
+ATTN_DEC_W(256, 4, attn_dec_w_256, float)
+ATTN_DEC_W(512, 2, attn_dec_w_512, float)
+ATTN_DEC_W(128, 4, attn_dec_w_h_128, __half)
+ATTN_DEC_W(256, 4, attn_dec_w_h_256, __half)
+
+// Merge key splits: one warp per (row, 32 dims), so the merge spreads over the GPU. Each split's row in `part` holds
+// the unnormalised output, then max and sum (at stride - 2); at most 64 splits.
+extern "C" __global__ void flash_combine_w(const float* part, float* out, int rows, int hd, int n_split, int stride) {
+    const int chunks = (hd + 31) >> 5;
+    const int gw = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (gw >= rows * chunks) return;  // whole warps
+    const int row = gw / chunks, d = (gw - row * chunks) * 32 + lane;
+    const float* p = part + (size_t)row * n_split * stride;
+    const int hm = stride - 2;
+    const bool a0 = lane < n_split, a1 = lane + 32 < n_split;
+    const float m0 = a0 ? p[lane * stride + hm] : -1e30f, m1 = a1 ? p[(lane + 32) * stride + hm] : -1e30f;
+    float mx = fmaxf(m0, m1);
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
+    const float w0 = a0 ? __expf(m0 - mx) : 0.f, w1 = a1 ? __expf(m1 - mx) : 0.f;
+    float sum = (a0 ? p[lane * stride + hm + 1] * w0 : 0.f) + (a1 ? p[(lane + 32) * stride + hm + 1] * w1 : 0.f);
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, o);
+    const float inv = sum > 0.f ? 1.f / sum : 0.f;
+    const bool ok = d < hd;
+    float a = 0.f;
+#pragma unroll 8
+    for (int s = 0; s < n_split; ++s) {
+        const float w = __shfl_sync(0xffffffff, s < 32 ? w0 : w1, s & 31);
+        if (ok) a += p[(size_t)s * stride + d] * w;
+    }
+    if (ok) out[(size_t)row * hd + d] = a * inv;
+}
 
 // ---- flash attention ----
 // One block (4 warps) per (KV head, tile of rows, key split). A row is one (token, query head) pair; the query heads
