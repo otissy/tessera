@@ -392,6 +392,15 @@ struct GpuModel {
     rope_freqs: Option<DevF>,
     /// ones (the widest head): the weight of Gemma 4's V norm
     ones: Option<DevF>,
+    /// Gemma 4: the per-layer inputs computed on the GPU
+    ple: Option<GpuPle>,
+}
+
+/// Gemma 4's projection of the embedding into the per-layer inputs: an f16 copy of the matrix (the GPU has no
+/// BF16 products) and the norm weights divided by sqrt(2).
+struct GpuPle {
+    proj: TRef,
+    norm: DevF,
 }
 
 type Result<T> = std::result::Result<T, String>;
@@ -1051,7 +1060,7 @@ impl Model {
         // Gemma 4: wide heads, the per-layer input branch (its products on the GPU) and the output scale; not yet:
         // its experts (moe2) and Qwen 4's mixers / hash embedding / sparse attention
         let gemma4_ok = |l: &Layer| {
-            g.graph().is_some_and(|gr| gr.attn_hd_ok(l.hd) && (l.out_scale == 1.0 || gr.can_scale()))
+            g.graph().is_some_and(|gr| gr.attn_hd_ok(l.hd) && (l.out_scale == 1.0 || gr.can_scale()) && (l.ple.is_none() || gr.can_glu_rows()))
                 && l.ple.as_ref().map_or(true, |p| p.inp_gate.dev.is_some() && p.proj.dev.is_some())
         };
         let base_ok = |l: &Layer| {
@@ -1112,7 +1121,32 @@ impl Model {
                     Some(hd) => Some(put(&vec![1.0; hd])?),
                     None => None,
                 };
-                self.full_gpu = Some(GpuModel { layers, output_norm: put(&self.output_norm)?, rope_freqs: opt(&self.rope_freqs)?, ones });
+                // Gemma 4: the projection of the embedding into the per-layer inputs runs on the GPU too
+                // (TESSERA_PLE_CPU=1: on the CPU)
+                let ple = match self.ple_proj {
+                    Some(pp) if gl.iter().any(|l| l.ple.is_some()) && std::env::var_os("TESSERA_PLE_CPU").is_none() => {
+                        let raw = self.map.bytes(pp.start, pp.len);
+                        let f16 = |f: &dyn Fn(&[u8]) -> f32, w: usize| -> Vec<u8> {
+                            raw.chunks_exact(w).flat_map(|c| tessera_cpu::half::f32_to_f16(f(c)).to_le_bytes()).collect()
+                        };
+                        let bytes: Option<Vec<u8>> = match pp.ty {
+                            GgmlType::Bf16 => Some(f16(&|c| tessera_cpu::half::bf16_to_f32(u16::from_le_bytes([c[0], c[1]])), 2)),
+                            GgmlType::F32 => Some(f16(&|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]), 4)),
+                            GgmlType::F16 => Some(raw.to_vec()),
+                            _ => None,
+                        };
+                        match bytes.filter(|_| g.supports(GgmlType::F16)) {
+                            Some(b) => {
+                                let dev = Some(DevMat { buf: g.upload(&b)?, offset: 0 });
+                                let norm: Vec<f32> = self.ple_proj_norm.iter().map(|v| v * std::f32::consts::FRAC_1_SQRT_2).collect();
+                                Some(GpuPle { proj: TRef { start: 0, len: b.len(), ty: GgmlType::F16, rows: pp.rows, cols: pp.cols, dev }, norm: put(&norm)? })
+                            }
+                            None => None,
+                        }
+                    }
+                    _ => None,
+                };
+                self.full_gpu = Some(GpuModel { layers, output_norm: put(&self.output_norm)?, rope_freqs: opt(&self.rope_freqs)?, ones, ple });
             }
         }
         self.gpu = Some(g);
@@ -1295,8 +1329,8 @@ struct GpuSession {
     logits: DevF,
     /// mixture-of-experts scratch (see `MoePass`), when the GPU layers have experts
     moe: Option<MoeBufs>,
-    /// Gemma 4: the per-layer inputs of this pass ([layer][token][n_embd_per_layer]) and the branch's gate scratch
-    ple: Option<(DevF, DevF)>,
+    /// Gemma 4: the per-layer inputs of this pass and the branch's scratch
+    ple: Option<PleBufs>,
     /// gated delta-net: per GPU layer (conv history, state) and the scratch; gated-query scratch
     gdn: Vec<Option<(DevF, DevF)>>,
     gdn_bufs: Option<GdnBufs>,
@@ -1314,6 +1348,15 @@ struct GdnBufs {
     /// sizes of a conv history and of a state, in floats (to clear them)
     hist_len: usize,
     state_len: usize,
+}
+
+struct PleBufs {
+    /// the per-layer inputs, [token][layer][n_embd_per_layer] (every layer, as the CPU computes them)
+    inp: DevF,
+    /// the branch's gate, [token][n_embd_per_layer]
+    gate: DevF,
+    /// the token table's rows (scaled), when the GPU computes the rest (`GpuModel::ple`)
+    rows: Option<DevF>,
 }
 
 struct MoeBufs {
@@ -1406,8 +1449,12 @@ impl<'m> Session<'m> {
             vc.push(gr.alloc(n)?);
         }
         let ple = if gpu_layers.iter().any(|l| l.ple.is_some()) {
-            let npl = hp.n_embd_per_layer;
-            Some((gr.alloc(cap * npl * n_gpu)?, gr.alloc(cap * npl)?))
+            let (npl, tot) = (hp.n_embd_per_layer, hp.n_embd_per_layer * m.layers.len());
+            let rows = match m.full_gpu.as_ref().and_then(|g| g.ple.as_ref()) {
+                Some(_) => Some(gr.alloc(cap * tot)?),
+                None => None,
+            };
+            Some(PleBufs { inp: gr.alloc(cap * tot)?, gate: gr.alloc(cap * npl)?, rows })
         } else {
             None
         };
@@ -1541,20 +1588,21 @@ impl<'m> Session<'m> {
         if let Some(sc) = m.emb_scale {
             x.iter_mut().for_each(|v| *v *= sc);
         }
-        // Gemma 4: the per-layer inputs of the GPU layers, laid out per layer so each layer reads one block
-        let pin = match s.ple {
-            Some((buf, _)) => {
-                let all = self.ple_inputs(tokens)?.ok_or("no per-layer inputs")?;
-                let (npl, n_gpu) = (hp.n_embd_per_layer, gm.layers.len());
-                let tot = npl * m.layers.len();
-                let mut v = vec![0f32; n_gpu * nb * npl];
-                for (l, dst) in v.chunks_exact_mut(nb * npl).enumerate() {
-                    for (b, d) in dst.chunks_exact_mut(npl).enumerate() {
-                        d.copy_from_slice(&all[b * tot + l * npl..b * tot + (l + 1) * npl]);
+        // Gemma 4: the per-layer inputs; with the projection on the GPU only the token table's rows go over
+        let pin = match &s.ple {
+            Some(p) => match (p.rows, m.ple_embd) {
+                (Some(buf), Some(pe)) => {
+                    let tot = hp.n_embd_per_layer * m.layers.len();
+                    let sc = (hp.n_embd_per_layer as f32).sqrt() * std::f32::consts::FRAC_1_SQRT_2;
+                    let mut v = vec![0f32; nb * tot];
+                    for (&t, row) in tokens.iter().zip(v.chunks_exact_mut(tot)) {
+                        m.qm(pe).row_f32(t as usize, row);
+                        row.iter_mut().for_each(|r| *r *= sc);
                     }
+                    Some((buf, v))
                 }
-                Some((buf, v))
-            }
+                _ => Some((p.inp, self.ple_inputs(tokens)?.ok_or("no per-layer inputs")?)),
+            },
             None => None,
         };
         clock.lap("gpu: embeddings");
@@ -1611,6 +1659,16 @@ impl<'m> Session<'m> {
         let on_gpu3 = |sh: &Shared| [sh.gate, sh.up, sh.down].iter().all(|t| t.dev.is_some());
         // the residual add that ends a layer is done together with the next norm
         let mut pending_add = false;
+        // Gemma 4: per-layer inputs = norm(projection of the embeddings) + the token table's rows (written in)
+        if let (Some(gp), Some(PleBufs { inp, rows: Some(rows), .. })) = (&gm.ple, &s.ple) {
+            let (npl, nl) = (hp.n_embd_per_layer, m.layers.len());
+            mm(gp.proj, s.x, *inp)?;
+            // the projection is scaled by 1/sqrt(n_embd) before its norm: the same as eps * n_embd
+            gr.rms_norm(*inp, gp.norm, *inp, npl, nb * nl, eps * ne as f32)?;
+            gr.add(*inp, *rows, nb * npl * nl)?;
+        }
+        // attention scratch per query row: the session's scratch holds `cap` tokens' worth
+        let srow = self.n_ctx * (s.cap / nb).max(1);
         for (l, (layer, gl)) in m.layers.iter().zip(&gm.layers).enumerate() {
             // head size and KV heads of this layer (Gemma 4: they differ between sliding and full layers)
             let (hd, n_kv) = (layer.hd, layer.n_kv);
@@ -1747,7 +1805,7 @@ impl<'m> Session<'m> {
                 let window = if layer.swa { hp.window.unwrap_or(0) } else { 0 };
                 // the layer whose cache this one reads (itself, or an earlier one of the same kind)
                 let src = layer.kv_src.unwrap_or(l);
-                gr.attention(s.q, s.kc[src], s.vc[src], s.att, s.scratch, nb, hp.n_head, group, hd, kv_dim, pos0, window, m.attn_scale, self.n_ctx)?;
+                gr.attention_rows(s.q, s.kc[src], s.vc[src], s.att, s.scratch, nb, hp.n_head, group, hd, kv_dim, pos0, window, m.attn_scale, self.n_ctx, srow)?;
                 if layer.gate_q {
                     gr.mul_sigmoid(s.att, s.gdn_bufs.as_ref().ok_or("no gated-query buffers")?.gate, nb * q_dim)?;
                 }
@@ -1842,10 +1900,11 @@ impl<'m> Session<'m> {
             if gl.ple_norm.is_some() || layer.out_scale != 1.0 {
                 gr.add(s.x, s.o, nb * ne)?;
                 pending_add = false;
-                if let (Some(p), Some(pn), Some((pin, pg))) = (&layer.ple, gl.ple_norm, s.ple) {
-                    let npl = hp.n_embd_per_layer;
+                if let (Some(p), Some(pn), Some(pb)) = (&layer.ple, gl.ple_norm, &s.ple) {
+                    let (npl, pg) = (hp.n_embd_per_layer, pb.gate);
                     mm(p.inp_gate, s.x, pg)?;
-                    gr.glu(pg, pin + (l * nb * npl * 4) as u64, nb * npl, true)?;
+                    // gelu(gate) * this layer's slice of each token's inputs
+                    gr.glu_rows(pg, pb.inp + (l * npl * 4) as u64, npl, nb, npl * m.layers.len(), true)?;
                     mm(p.proj, pg, s.o)?;
                     gr.rms_norm(s.o, pn, s.o, ne, nb, eps)?;
                     gr.add(s.x, s.o, nb * ne)?;

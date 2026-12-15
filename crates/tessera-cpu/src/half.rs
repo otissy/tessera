@@ -33,6 +33,37 @@ pub fn bf16_to_f32(h: u16) -> f32 {
     f32::from_bits((h as u32) << 16)
 }
 
+/// f32 to IEEE half bits, rounded to nearest even; too large becomes infinity, NaN stays NaN.
+pub fn f32_to_f16(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32;
+    let man = b & 0x7f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if man != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        // subnormal half (or zero): the f32 value is m * 2^(exp - 150), the half one r * 2^-24
+        if e < -10 {
+            return sign;
+        }
+        let m = man | 0x80_0000;
+        let shift = (14 - e) as u32;
+        let (r, rem, half) = (m >> shift, m & ((1 << shift) - 1), 1u32 << (shift - 1));
+        let r = if rem > half || (rem == half && r & 1 == 1) { r + 1 } else { r };
+        return sign | r as u16;
+    }
+    let r = ((e as u32) << 10) | (man >> 13);
+    let rem = man & 0x1fff;
+    // a carry out of the mantissa correctly bumps the exponent (up to infinity)
+    let r = if rem > 0x1000 || (rem == 0x1000 && r & 1 == 1) { r + 1 } else { r };
+    sign | r as u16
+}
+
 /// Little-endian f16 at `b[o..o + 2]` as f32.
 #[inline]
 pub fn f16_at(b: &[u8], o: usize) -> f32 {
@@ -56,5 +87,23 @@ mod tests {
         assert!(f16_to_f32(0x7e00).is_nan());
         assert_eq!(bf16_to_f32(0x3f80), 1.0);
         assert_eq!(bf16_to_f32(0xc040), -3.0);
+    }
+
+    #[test]
+    fn f32_to_f16_round_trip() {
+        // every finite half survives f16 -> f32 -> f16
+        for h in 0u16..=0xffff {
+            let f = f16_to_f32(h);
+            if f.is_nan() {
+                assert!(f16_to_f32(f32_to_f16(f)).is_nan());
+            } else {
+                assert_eq!(f32_to_f16(f), h, "{h:#06x}");
+            }
+        }
+        assert_eq!(f32_to_f16(1.0 + 2f32.powi(-11)), 0x3c00); // tie: to even
+        assert_eq!(f32_to_f16(1.0 + 3.0 * 2f32.powi(-11)), 0x3c02); // tie: to even (up)
+        assert_eq!(f32_to_f16(70000.0), 0x7c00);
+        assert_eq!(f32_to_f16(-1e-9), 0x8000);
+        assert_eq!(f32_to_f16(2f32.powi(-25) * 1.5), 0x0001);
     }
 }

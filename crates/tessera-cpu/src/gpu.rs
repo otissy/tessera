@@ -156,6 +156,20 @@ pub trait Graph {
     fn scale(&self, _x: DevF, _s: f32, _n: usize) -> Result<(), String> {
         Err("this GPU backend has no scale kernel".into())
     }
+    /// Whether `glu_rows` is there.
+    fn can_glu_rows(&self) -> bool {
+        false
+    }
+    /// `rows` rows of `n`: g[r][i] = act(g[r][i]) * u[r * ustride + i] (gelu or silu)
+    fn glu_rows(&self, _g: DevF, _u: DevF, _n: usize, _rows: usize, _ustride: usize, _gelu: bool) -> Result<(), String> {
+        Err("this GPU backend has no glu_rows kernel".into())
+    }
+    /// `attention` with `srow` scratch floats per query row (n_ctx in `attention`); a bigger scratch lets the
+    /// backend split short contexts over more blocks.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_rows(&self, q: DevF, kc: DevF, vc: DevF, out: DevF, scratch: DevF, nb: usize, n_head: usize, group: usize, hd: usize, kv_dim: usize, pos0: usize, window: usize, scale: f32, n_ctx: usize, _srow: usize) -> Result<(), String> {
+        self.attention(q, kc, vc, out, scratch, nb, n_head, group, hd, kv_dim, pos0, window, scale, n_ctx)
+    }
     fn store_kv(&self, src: DevF, cache: DevF, n: usize, pos0: usize, total: usize) -> Result<(), String>;
     /// x += y, then out = rms_norm(x) * w (`rows` rows of `n`).
     #[allow(clippy::too_many_arguments)]

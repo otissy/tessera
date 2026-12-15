@@ -433,7 +433,7 @@ impl Cuda {
                 "flash_decode2_128", "flash_decode2_256", "flash_decode2_h_64", "flash_decode2_h_128", "flash_decode2_h_256",
                 "mvq_glu_q8_q8_0", "mvq_glu_q8_q4_0", "mvq_glu_q8_q4_k", "mvq_glu_q8_q5_k", "mvq_glu_q8_q6_k", "gdn_conv", "gdn_rec_64", "gdn_rec_128",
                 "gdn_rec_256", "gdn_norm", "split_gate", "mul_sigmoid", "gdn_conv_par", "gdn_hist", "gdn_qknorm", "gdn_rec2_64",
-                "gdn_rec2_128", "gdn_rec2_256", "attention2_x512", "scale",
+                "gdn_rec2_128", "gdn_rec2_256", "attention2_x512", "scale", "glu_rows", "attn512_dec",
             ] {
                 let mut f = std::ptr::null_mut();
                 let kn = std::ffi::CString::new(k).unwrap();
@@ -910,6 +910,10 @@ impl Graph for Cuda {
     }
 
     fn attention(&self, q: DevF, kc: DevF, vc: DevF, out: DevF, scratch: DevF, nb: usize, n_head: usize, group: usize, hd: usize, kv_dim: usize, pos0: usize, window: usize, scale: f32, n_ctx: usize) -> Result<(), String> {
+        self.attention_rows(q, kc, vc, out, scratch, nb, n_head, group, hd, kv_dim, pos0, window, scale, n_ctx, n_ctx)
+    }
+
+    fn attention_rows(&self, q: DevF, kc: DevF, vc: DevF, out: DevF, scratch: DevF, nb: usize, n_head: usize, group: usize, hd: usize, kv_dim: usize, pos0: usize, window: usize, scale: f32, n_ctx: usize, srow: usize) -> Result<(), String> {
         // flash attention: K/V tiles through shared memory, online softmax, key splits when there are few blocks.
         // Generation (a few rows per KV head): the decode kernel, its four warps on different keys.
         let half = self.kv_half(hd);
@@ -964,8 +968,8 @@ impl Graph for Cuda {
                 } else {
                     target.div_ceil(blocks).max(n_ctx.div_ceil(2048))
                 };
-                // the partial results go to `scratch` (at least n_ctx floats per row)
-                let n_split = n_split.min(64).min(n_ctx / (hdm + 2)).max(1);
+                // the partial results go to `scratch` (srow floats per row)
+                let n_split = n_split.min(64).min(srow / (hdm + 2)).max(1);
                 let a = Args::new()
                     .p(q)
                     .p(kc)
@@ -1010,6 +1014,20 @@ impl Graph for Cuda {
             if hd > 512 {
                 return Err(format!("no attention kernel for head size {hd}"));
             }
+            // generation: one block per (head, key split), merged by flash_combine
+            const STRIDE: usize = 512 + 2;
+            if let (true, Ok(f), Ok(comb)) = (nb <= 4 && hd % 16 == 0, self.op("attn512_dec"), self.op("flash_combine")) {
+                let blocks = n_head * nb;
+                let n_split = (4 * self.sms).div_ceil(blocks).max(n_ctx.div_ceil(512)).min(64).min(srow / STRIDE).max(1);
+                let a = a.p(self.pos_ptr(pos0)).i(window as i32).f(scale).i(n_split as i32);
+                self.launch(f, ((n_head * n_split) as u32, nb as u32), 128, a)?;
+                if n_split > 1 {
+                    let rows = nb * n_head;
+                    let a = Args::new().p(scratch).p(out).i(rows as i32).i(hd as i32).i(n_split as i32).i(STRIDE as i32);
+                    self.launch(comb, ((rows as u32).div_ceil(4), 1), 128, a)?;
+                }
+                return Ok(());
+            }
             let f = self.op("attention2_x512")?;
             return self.launch(f, (n_head as u32, nb as u32), 128, a.p(self.pos_ptr(pos0)).i(window as i32).f(scale).i(n_ctx as i32));
         }
@@ -1045,6 +1063,15 @@ impl Graph for Cuda {
 
     fn glu(&self, g: DevF, u: DevF, n: usize, gelu: bool) -> Result<(), String> {
         self.launch(self.op("glu")?, ((n as u32).div_ceil(256), 1), 256, Args::new().p(g).p(u).i(n as i32).i(gelu as i32))
+    }
+
+    fn can_glu_rows(&self) -> bool {
+        self.op("glu_rows").is_ok()
+    }
+
+    fn glu_rows(&self, g: DevF, u: DevF, n: usize, rows: usize, ustride: usize, gelu: bool) -> Result<(), String> {
+        let a = Args::new().p(g).p(u).i(n as i32).i(rows as i32).i(ustride as i32).i(gelu as i32);
+        self.launch(self.op("glu_rows")?, (((n * rows) as u32).div_ceil(256), 1), 256, a)
     }
 
     fn store_kv(&self, src: DevF, cache: DevF, n: usize, pos0: usize, total: usize) -> Result<(), String> {

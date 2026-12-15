@@ -630,6 +630,89 @@ extern "C" __global__ void scale(float* x, float s, int n) {
     if (i < n) x[i] *= s;
 }
 
+// g[r][i] = act(g[r][i]) * u[r * ustride + i] for `rows` rows of n (Gemma 4's per-layer inputs: u is one layer's
+// slice of every token's row)
+extern "C" __global__ void glu_rows(float* g, const float* u, int n, int rows, int ustride, int gelu) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * rows) return;
+    int r = i / n, c = i - r * n;
+    float x = g[i];
+    float a = gelu ? 0.5f * x * (1.f + tanhf(0.7978846f * x * (1.f + 0.044715f * x * x))) : x / (1.f + __expf(-x));
+    g[i] = a * u[(size_t)r * ustride + c];
+}
+
+// Generation with heads of up to 512 values (f32 cache). One block (4 warps) per (query head, key split) and token:
+// blockIdx.x = split * n_head + head, blockIdx.y = token. Each warp walks its keys with an online softmax (lane = 16
+// dims), the four warps are merged in shared memory, and the split's (output, max, sum) goes to part for
+// flash_combine, or straight to out when there is one split.
+extern "C" __global__ void __launch_bounds__(128) attn512_dec(const float* q, const float* kc, const float* vc, float* out,
+                                                              float* part, int n_head, int group, int hd, int kv_dim, int pos0,
+                                                              const int* pp, int window, float scale, int n_split) {
+    constexpr int HD = 512, C = HD / 32;
+    const int h = blockIdx.x % n_head, split = blockIdx.x / n_head, b = blockIdx.y, kh = h / group;
+    const int pos = (pp ? *pp : pos0) + b;
+    const int klo = window > 0 ? max(0, pos + 1 - window) : 0;
+    const int per = (pos + 1 - klo + n_split - 1) / n_split;
+    const int k0 = klo + split * per, k1 = min(pos + 1, k0 + per);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, d0 = lane * C;
+    const bool mine = d0 < hd;
+    const float* qh = q + ((size_t)b * n_head + h) * hd;
+    float qr[C], acc[C];
+#pragma unroll
+    for (int j = 0; j < C; ++j) {
+        qr[j] = mine ? qh[d0 + j] * scale : 0.f;
+        acc[j] = 0.f;
+    }
+    float m = -1e30f, l = 0.f;
+    for (int t = k0 + warp; t < k1; t += 4) {
+        const float* kr = kc + (size_t)t * kv_dim + (size_t)kh * hd + d0;
+        float s = 0.f;
+        if (mine) {
+#pragma unroll
+            for (int j = 0; j < C; ++j) s += qr[j] * kr[j];
+        }
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
+        const float mn = fmaxf(m, s), corr = __expf(m - mn), p = __expf(s - mn);
+        l = l * corr + p;
+        m = mn;
+        if (mine) {
+            const float* vr = vc + (size_t)t * kv_dim + (size_t)kh * hd + d0;
+#pragma unroll
+            for (int j = 0; j < C; ++j) acc[j] = acc[j] * corr + p * vr[j];
+        }
+    }
+    __shared__ float mrg[4][HD + 2];
+#pragma unroll
+    for (int j = 0; j < C; ++j) mrg[warp][d0 + j] = acc[j];
+    if (lane == 0) {
+        mrg[warp][HD] = m;
+        mrg[warp][HD + 1] = l;
+    }
+    __syncthreads();
+    float mx = -1e30f;
+    for (int w = 0; w < 4; ++w) mx = fmaxf(mx, mrg[w][HD]);
+    float f[4], sum = 0.f;
+    for (int w = 0; w < 4; ++w) {
+        f[w] = __expf(mrg[w][HD] - mx);
+        sum += mrg[w][HD + 1] * f[w];
+    }
+    const size_t row = (size_t)b * n_head + h;
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) {
+        float o = 0.f;
+        for (int w = 0; w < 4; ++w) o += mrg[w][d] * f[w];
+        if (n_split == 1) {
+            out[row * hd + d] = sum > 0.f ? o / sum : 0.f;
+        } else {
+            float* pr = part + (row * n_split + split) * (HD + 2);
+            pr[d] = o;
+            if (d == 0) {
+                pr[HD] = mx;
+                pr[HD + 1] = sum;
+            }
+        }
+    }
+}
+
 // ---- the key/value cache: f32 or f16 ----
 template <class KV> struct KVT;
 template <> struct KVT<float> {
